@@ -50,6 +50,7 @@ struct Args {
   bool filter_sample_full = false;
   bool gpu = false;
   bool context_oracle = false;
+  bool crystal_gpu = false;
   spectra8::Codec codec = spectra8::Codec::Beam;
   int auto_min_gain_pct = 1;  // Codec::Auto only
   bool auto_max_level = false;
@@ -175,7 +176,7 @@ void usage(FILE* f) {
       "                          (no files => stdin to stdout)\n"
       "\n"
       "Frame:\n"
-      "  --block-log=N           block size as log2 bytes (14-28, 16 KiB .. 256 MiB)\n"
+      "  --block-log=N           block size as log2 bytes (12-28, 4 KiB .. 256 MiB)\n"
       "                          default: 18 at L1-2, 20 at L3-8, 21 at L9,\n"
       "                          22 at L10-11\n"
       "  --seek-table            emit a seek table (random access)\n"
@@ -232,6 +233,8 @@ void usage(FILE* f) {
       "  level 9 with the matching BCJ filter.\n"
       "  --codec, --level, or --block-log keeps the choice you passed.\n"
       "  --gpu                   Metal GPU match finder if available (Beam only)\n"
+      "  --crystal-gpu           Crystal static lattice only (no BWT text mode;\n"
+      "                          levels 10-11 encode as level 9). Implies --crystal.\n"
       "  --context-oracle        enable PAQ-style context cost modeling in Beam Ultra\n"
       "\n"
       "Auto (--codec auto):\n"
@@ -287,6 +290,14 @@ void usage(FILE* f) {
       "    --stats                 with --dir: under every row print the\n"
       "                            filters detected / kept, wire format and\n"
       "                            Auto codec mix (Auto rows always show the mix)\n"
+      "    --block-log=N           with --dir: Spectra8 block size, log2 bytes\n"
+      "                            (12-28, 4 KiB .. 256 MiB). zstd and lzma rows\n"
+      "                            keep their own framing\n"
+      "    --crystal-pages         with --dir: train a Crystal profile on each\n"
+      "                            file (stride scanned from the bytes) and\n"
+      "                            compress Crystal in 4 KiB blocks, or in\n"
+      "                            --block-log when that is set. Filters stay\n"
+      "                            off on that row\n"
       "    --auto-max-level        race Auto at each codec's max (not L5)\n"
       "    --no-filter             skip the external byte-filter stage\n"
       "    --rle                   also try post-filter byte-RLE; keep best\n"
@@ -580,6 +591,11 @@ int parse_args(int argc, char** argv, Args& a) {
       else if (s == "--filter-full-sample") a.filter_sample_full = true;
       else if (s == "--no-filter-fallback") a.filter_fallback = false;
       else if (s == "--gpu") a.gpu = true;
+      else if (s == "--crystal-gpu") {
+        a.codec = spectra8::Codec::Crystal;
+        a.codec_set = true;
+        a.crystal_gpu = true;
+      }
       else if (s == "--context-oracle") a.context_oracle = true;
       else if (s == "--beam" || s == "--lz") {
         a.codec = spectra8::Codec::Beam;
@@ -766,6 +782,8 @@ int main(int argc, char** argv) {
     int bench_level = 0;  // --dir: 0 => default multi-level matrix
     unsigned bench_parallel = 1;  // --dir: files in flight; 0 => all cores
     bool bench_stats = false;     // --dir: filter / wire / auto-mix report per row
+    bool crystal_pages = false;   // --dir: Crystal 4 KiB blocks + learned profile
+    int crystal_block_log = 0;    // with --crystal-pages: 0 => 4 KiB
     bool bench_complete = false;  // --complete: benchmark full dataset (100 MB for enwik8)
     bool h2d = false;
     spectra8_cli::BenchDist dist = spectra8_cli::BenchDist::Binomial;
@@ -925,6 +943,22 @@ int main(int argc, char** argv) {
         if (!parse_only_mask(argv[i] + 7, bench_only)) return 1;
       } else if (std::strcmp(argv[i], "--stats") == 0) {
         bench_stats = true;
+      } else if (std::strcmp(argv[i], "--crystal-pages") == 0) {
+        crystal_pages = true;
+      } else if ((std::strcmp(argv[i], "--block-log") == 0 && i + 1 < argc) ||
+                 std::strncmp(argv[i], "--block-log=", 12) == 0) {
+        const char* v = argv[i][11] == '=' ? argv[i] + 12 : argv[++i];
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || n < spectra8::kMinBlockLog ||
+            n > spectra8::kMaxBlockLog) {
+          std::fprintf(stderr,
+                       "spectra8 bench: --block-log must be %d..%d "
+                       "(4 KiB .. 256 MiB)\n",
+                       spectra8::kMinBlockLog, spectra8::kMaxBlockLog);
+          return 1;
+        }
+        crystal_block_log = static_cast<int>(n);
       } else if ((std::strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) ||
                  std::strncmp(argv[i], "--parallel=", 11) == 0) {
         const char* v = argv[i][10] == '=' ? argv[i] + 11 : argv[++i];
@@ -993,10 +1027,15 @@ int main(int argc, char** argv) {
       verdict = true;
     }
     if (!dist_set && verdict) dist = spectra8_cli::BenchDist::All;
+    if (crystal_pages && bench_dir.empty()) {
+      std::fprintf(stderr, "spectra8 bench: --crystal-pages requires --dir\n");
+      return 1;
+    }
     if (!bench_dir.empty())
       return spectra8_cli::run_dir_bench(bench_dir, verdict_no_filter, bench_auto_gain,
                                           bench_auto_codecs, bench_only, bench_level,
-                                          bench_parallel, bench_stats);
+                                          bench_parallel, bench_stats, crystal_pages,
+                                          crystal_block_log);
     if (h2d)
       return spectra8_cli::run_h2d_bench(seconds, bytes, codec);
     if (!spectra8::codec_available(codec)) {
@@ -1142,6 +1181,7 @@ int main(int argc, char** argv) {
       cp.filter_mask = a.filter_mask;
       cp.gpu = a.gpu;
       cp.context_oracle = a.context_oracle;
+      cp.crystal_gpu = a.crystal_gpu;
       rc = spectra8_cli::encode_logfile(in, out, cp, &lines, &ib, &ob);
     } else {
       rc = spectra8_cli::decode_logfile(in, out, &lines, &ib, &ob);
@@ -1191,7 +1231,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "spectra8: executable input, using lzma level %d with BCJ filter\n",
                    a.level);
   } else if (a.compress && !a.logfile && a.codec_set &&
-             a.codec == spectra8::Codec::Crystal && !a.block_log_set &&
+             a.codec == spectra8::Codec::Crystal && !a.crystal_gpu &&
+             !a.block_log_set &&
              looks_like_text_file(input)) {
     // Crystal's BWT text mode gains ~9% from 8 MiB blocks over the 1 MiB
     // default; the lattice path on binary data does not, so only on text.
@@ -1226,6 +1267,7 @@ int main(int argc, char** argv) {
     cp.filter_mask = a.filter_mask;
     cp.gpu = a.gpu;
     cp.context_oracle = a.context_oracle;
+    cp.crystal_gpu = a.crystal_gpu;
     auto r = spectra8::compress(input, output, cp);
     if (!r) {
       std::fprintf(stderr, "spectra8: compression failed: %s\n",

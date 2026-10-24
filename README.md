@@ -127,6 +127,7 @@ With no `--codec`, the command-line tool samples the file:
 
 ```sh
 spectra8 -z --codec crystal -5 page.bin page.lhc4
+spectra8 -z --crystal-gpu -5 page.bin page.lhc4   # lattice only; levels 10–11 encode as level 9
 spectra8 -z --codec grating counts.i32 counts.lhc4
 spectra8 -z --laser -5 libfoo.so libfoo.lhc4
 spectra8 -z notes.txt notes.lhc4          # text: Prism, 128 MiB, word filter
@@ -351,13 +352,14 @@ Some useful command-line options are listed below. `spectra8 --help` is the full
 |---|---|
 | `-0` … `-9`, `--level=N` | Level 0–11. Level 0 selects the Flash layout. Default 6 |
 | `--ultra` | Level 11 |
-| `--block-log=N` | Block size, log2 bytes, 14–28 (16 KiB … 256 MiB) |
+| `--block-log=N` | Block size, log2 bytes, 12–28 (4 KiB … 256 MiB) |
 | `--filter`, `--filter-mask=LIST` | Byte-filter stage, optionally restricted |
 | `--auto-gain=N` | Percent a slower decoder must save per doubling of decode time. Default 1. `0` keeps the smallest |
 | `--auto-codecs=root` | Race zstd, Beam and Crystal |
 | `--auto-max-level` | Race each codec at its own highest effort |
 | `--seek-table`, `--block-crc`, `--content-crc` | Random access and checksums. Off by default. Spectra8 frames only |
 | `--gpu` | Beam match finding on the GPU, when the build has one |
+| `--crystal-gpu` | Crystal static lattice only (no BWT; levels 10–11 encode as level 9) |
 
 Auto evaluates candidates in order of their nominal decompression speed, from fastest to slowest. The nominal rates, in MB/s, are zstd 2000, Beam 700, Crystal 300 (8 at levels 10–11), Mosaic 280, Laser 180, Prism 140, lzma 70, bzip3 16. A codec that decodes twice as slowly has to be `gain` percent smaller.
 

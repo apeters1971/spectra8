@@ -2363,7 +2363,8 @@ void serialize_block(const u8* bsrc, usize block, bool last, int level,
                      bool filter_sample_full, u64 filter_mask, bool bwt,
                      bool mosaic, bool oracle, bool crystal, bool flash,
                      bool laser, bool grating, bool context_oracle, u32 crystal_profile,
-                     std::vector<u8>& out, u8* wrote_transform = nullptr) {
+                     bool crystal_gpu, std::vector<u8>& out,
+                     u8* wrote_transform = nullptr) {
   bool all_eq = block > 0;
   for (usize i = 1; i < block; ++i)
     if (bsrc[i] != bsrc[0]) {
@@ -2480,7 +2481,7 @@ void serialize_block(const u8* bsrc, usize block, bool last, int level,
       filter_intermediate = 0;
     }
   } else if (crystal_profile != 0) {
-    build_crystal_block(bsrc, block, level, payload, crystal_profile);
+    build_crystal_block(bsrc, block, level, payload, crystal_profile, crystal_gpu);
     type = (!payload.empty() && payload.size() < block) ? BlockType::Crystal : BlockType::Stored;
     if (type == BlockType::Stored) {
       payload.clear();
@@ -2498,7 +2499,7 @@ void serialize_block(const u8* bsrc, usize block, bool last, int level,
       else if (grating)
         build_grating_block(p, len, dst);
       else
-        build_crystal_block(p, len, lv, dst);
+        build_crystal_block(p, len, lv, dst, /*profile=*/0, crystal_gpu);
     };
     auto try_alt = [&](const u8* p, usize len, std::vector<u8>& dst) {
       try_alt_at(p, len, level, dst);
@@ -2902,7 +2903,7 @@ void serialize_block(const u8* bsrc, usize block, bool last, int level,
                   p.filters, p.filter_fallback, p.filter_rle, p.filter_dict,
                   p.filter_sample_full, p.filter_mask, p.bwt, p.mosaic, p.oracle,
                   p.crystal, p.flash, p.laser, p.grating, p.context_oracle,
-                  p.crystal_profile, out, wrote_transform);
+                  p.crystal_profile, p.crystal_gpu, out, wrote_transform);
 }
 
 }  // namespace
@@ -3021,7 +3022,7 @@ void frame_compress(const u8* src, usize n, const EncodeParams& p,
                         /*filter_mask=*/~u64{0}, /*bwt=*/false, /*mosaic=*/false, /*oracle=*/false,
                         /*crystal=*/false, /*flash=*/false, /*laser=*/false, /*grating=*/false,
                         p.context_oracle, /*crystal_profile=*/0,
-                        bufs[i], &block_transform[i]);
+                        /*crystal_gpu=*/false, bufs[i], &block_transform[i]);
       });
     }
     encoded = true;
@@ -3038,7 +3039,7 @@ void frame_compress(const u8* src, usize n, const EncodeParams& p,
                       p.filter_fallback, p.filter_rle, p.filter_dict,
                       p.filter_sample_full, p.filter_mask, p.bwt, p.mosaic,
                       p.oracle, p.crystal, p.flash, p.laser, p.grating, p.context_oracle,
-                      p.crystal_profile, bufs[i], &block_transform[i]);
+                      p.crystal_profile, p.crystal_gpu, bufs[i], &block_transform[i]);
     });
   }
 

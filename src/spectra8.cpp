@@ -232,7 +232,18 @@ detail::EncodeParams make_encode_params(const CompressParams& p) {
           ? (p.profile_id ? p.profile_id : static_cast<std::uint32_t>(p.profile))
           : static_cast<std::uint32_t>(g_thread_profile));
 
-  const bool flash = (p.codec == Codec::Flash) || (p.level == 0);
+  // A lattice-only Crystal decoder has no BWT inverse and no context mixer.
+  // Clamp before the level-0 Flash shortcut and before the block-size pick,
+  // so L10-11 with the flag use the level-9 lattice block size.
+  const bool crystal_gpu = p.crystal_gpu &&
+                           (p.codec == Codec::Crystal || crystal_profile != 0) &&
+                           p.codec != Codec::Flash;
+  if (crystal_gpu) {
+    if (level < 1) level = 1;
+    if (level > 9) level = 9;
+  }
+
+  const bool flash = (p.codec == Codec::Flash) || (level == 0);
   const bool laser = !flash && (p.codec == Codec::Laser);
   const bool grating = !flash && !laser && (p.codec == Codec::Grating);
   const bool bwt = !flash && !laser && !grating && (p.codec == Codec::Prism);
@@ -272,7 +283,8 @@ detail::EncodeParams make_encode_params(const CompressParams& p) {
                               laser,
                               grating,
                               context_oracle,
-                              crystal_profile};
+                              crystal_profile,
+                              crystal_gpu};
 }
 
 Result<std::size_t> compress_spectra8(std::span<const std::byte> src,
@@ -767,6 +779,7 @@ static spectra8::CompressParams options_from_c(
     p.profile = static_cast<spectra8::Profile>(options->profile);
     p.profile_id = options->profile_id ? options->profile_id : static_cast<unsigned>(options->profile);
   }
+  if (options->crystal_gpu) p.crystal_gpu = true;
   return p;
 }
 

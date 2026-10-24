@@ -167,10 +167,14 @@ int print_codec_explain();
 // Auto rows always print the codec mix (which flavour won how many files);
 // `stats` (`--stats`) prints the full CompressStats report -- filters detected
 // / kept on the wire, wire format, Auto mix -- under every row.
+// `crystal_pages` (`--crystal-pages`) trains a Crystal profile on each file
+// (stride scanned from the bytes) and compresses Crystal rows in 4 KiB blocks,
+// or in `crystal_block_log` when that is in [kMinBlockLog, kMaxBlockLog].
 int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
                   spectra8::CodecMask auto_codecs = spectra8::kAutoCodecsAll,
                   spectra8::CodecMask only_rows = ~spectra8::CodecMask{0},
-                  int level = 0, unsigned parallel = 1, bool stats = false);
+                  int level = 0, unsigned parallel = 1, bool stats = false,
+                  bool crystal_pages = false, int crystal_block_log = 0);
 
 // `bench --h2d`: CPU unzip vs H2D vs the overlapped page pump (and a dummy
 // device consume). Times the three legs in docs/cpu-h2d-page-service.md.

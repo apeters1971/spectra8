@@ -37,6 +37,8 @@
 #include "util/dict_filter.hpp"
 #include "util/pack_filter.hpp"
 #include "ext/filter_frame.hpp"
+#include "crystal/crystal.hpp"
+#include "util/format.hpp"
 #include "flash/flash.hpp"
 #include "util/huffman.hpp"
 #include "util/tans.hpp"
@@ -4320,6 +4322,130 @@ void test_base64_filter() {
   std::printf("  [base64] all unit & pipeline checks passed\n");
 }
 
+// Payload kind byte (crystal.cpp). A GPU lattice decoder reads 0 and 3 only.
+constexpr int kCryKindStored = 0;
+constexpr int kCryKindCm = 1;
+constexpr int kCryKindCmFlag = 2;
+constexpr int kCryKindStatic = 3;
+constexpr int kCryKindBwt = 4;
+
+std::string crystal_prose(std::size_t n) {
+  static const char* kSent[] = {
+      "The detector recorded a clean track through the first silicon layer. ",
+      "Downstream chambers measured a slower drift in the outer field. ",
+      "Calibration constants shifted after the magnet cycle on Tuesday. ",
+      "Operators kept the spare crate warm during the access period. ",
+      "A short note in the log described the noisy channel near sector seven. ",
+      "Reconstruction preferred the vertex with the smaller chi squared. ",
+      "The shifter copied the histogram into the evening report. ",
+      "No alarm fired, but the pedestal mean walked upward all afternoon. ",
+  };
+  std::string text;
+  text.reserve(n + 64);
+  for (int i = 0; text.size() < n; ++i) {
+    text += kSent[i % 8];
+    text += std::to_string(i);
+    text += " ";
+  }
+  text.resize(n);
+  return text;
+}
+
+int crystal_payload_kind(const std::vector<spectra8::detail::u8>& payload) {
+  if (payload.size() < 2 || payload[0] != 1) return -1;
+  return payload[1];
+}
+
+int frame_crystal_kind(std::span<const std::byte> frame) {
+  using namespace spectra8::detail;
+  ByteReader r(reinterpret_cast<const u8*>(frame.data()), frame.size());
+  if (!r.take(kMagicLen)) return -1;
+  r.byte();
+  r.byte();
+  r.byte();
+  r.varint();
+  const u8 bt = r.byte();
+  r.varint();
+  if (r.error) return -1;
+  if ((bt & kBlockTypeMask) != static_cast<u8>(BlockType::Crystal)) return -1;
+  const auto plen = static_cast<usize>(r.varint());
+  const u8* p = r.take(plen);
+  if (r.error || !p || plen < 2) return -1;
+  return p[1];
+}
+
+void test_crystal_gpu_flag() {
+  using spectra8::detail::u8;
+  const std::string text = crystal_prose(96 * 1024);
+  const u8* src = reinterpret_cast<const u8*>(text.data());
+  const std::size_t n = text.size();
+
+  std::vector<u8> plain, gpu;
+  spectra8::detail::build_crystal_block(src, n, 1, plain);
+  spectra8::detail::build_crystal_block(src, n, 1, gpu, 0, true);
+  const int plain_kind = crystal_payload_kind(plain);
+  const int gpu_kind = crystal_payload_kind(gpu);
+  check(plain_kind == kCryKindBwt,
+        "crystal L1 prose selects the BWT payload (kind " + std::to_string(plain_kind) +
+            ", gpu kind " + std::to_string(gpu_kind) + ")");
+  check(gpu_kind == kCryKindStatic || gpu_kind == kCryKindStored,
+        "crystal_gpu payload is static lattice or stored");
+  check(gpu_kind != kCryKindBwt && gpu_kind != kCryKindCm && gpu_kind != kCryKindCmFlag,
+        "crystal_gpu payload is not BWT or context mixing");
+
+  std::vector<u8> back(n);
+  auto st = spectra8::detail::decode_crystal_block(gpu.data(), gpu.size(), back.data(), n);
+  check(st == spectra8::Status::Ok, "crystal_gpu decode ok");
+  check(std::memcmp(back.data(), src, n) == 0, "crystal_gpu decode matches");
+
+  std::vector<u8> hi;
+  spectra8::detail::build_crystal_block(src, 8 * 1024, 11, hi, 0, true);
+  const int hi_kind = crystal_payload_kind(hi);
+  check(hi_kind == kCryKindStatic || hi_kind == kCryKindStored,
+        "crystal_gpu level 11 encodes as the static lattice");
+  back.assign(8 * 1024, 0);
+  st = spectra8::detail::decode_crystal_block(hi.data(), hi.size(), back.data(), 8 * 1024);
+  check(st == spectra8::Status::Ok && std::memcmp(back.data(), src, 8 * 1024) == 0,
+        "crystal_gpu level 11 roundtrip");
+
+  spectra8::CompressParams p;
+  p.codec = spectra8::Codec::Crystal;
+  p.level = 11;
+  p.crystal_gpu = true;
+  auto csrc = std::span<const std::byte>(reinterpret_cast<const std::byte*>(text.data()), n);
+  std::vector<std::byte> comp(spectra8::compress_bound(n, spectra8::Codec::Crystal));
+  auto cr = spectra8::compress(csrc, comp, p);
+  check(cr.ok(), "crystal_gpu compress ok");
+  if (cr.ok()) {
+    const int framed = frame_crystal_kind(std::span<const std::byte>(comp.data(), cr.value));
+    check(framed == kCryKindStatic || framed == kCryKindStored,
+          "crystal_gpu frame kind is static or stored");
+    std::vector<std::byte> decomp(n);
+    auto dr = spectra8::decompress(std::span<const std::byte>(comp.data(), cr.value), decomp);
+    check(dr.ok() && dr.value == n && std::memcmp(decomp.data(), csrc.data(), n) == 0,
+          "crystal_gpu frame roundtrip");
+  }
+
+  spectra8_compress_options opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.codec = SPECTRA8_CODEC_CRYSTAL;
+  opt.level = 5;
+  opt.crystal_gpu = 1;
+  std::vector<std::byte> cdst(spectra8_compress_bound_codec(n, SPECTRA8_CODEC_CRYSTAL));
+  size_t written = 0;
+  auto cst = spectra8_compress_with_options(text.data(), n, cdst.data(), cdst.size(), &opt,
+                                            &written);
+  check(cst == SPECTRA8_OK, "C crystal_gpu compress ok");
+  if (cst == SPECTRA8_OK) {
+    check(frame_crystal_kind(std::span<const std::byte>(cdst.data(), written)) == kCryKindStatic ||
+              frame_crystal_kind(std::span<const std::byte>(cdst.data(), written)) ==
+                  kCryKindStored,
+          "C crystal_gpu frame kind is static or stored");
+  }
+
+  std::printf("  [crystal_gpu] lattice-only encoder flag passed\n");
+}
+
 void test_crystal_match_bypass() {
   std::string repetitive;
   for (int i = 0; i < 300; ++i) {
@@ -4719,6 +4845,7 @@ int main() {
   test_digit_norm_filter();
   test_word_norm_filter();
   test_base64_filter();
+  test_crystal_gpu_flag();
   test_crystal_match_bypass();
   test_fused_transforms();
   test_accelerated_bit_unpack();

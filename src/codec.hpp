@@ -44,6 +44,7 @@ struct EncodeParams {
   bool grating = false;    // use the Grating (order-0 integer rANS) block mode
   bool context_oracle;     // PAQ-style context cost modeling / evaluation
   u32 crystal_profile;      // static probability profile for Crystal block mode
+  bool crystal_gpu;         // Crystal: static lattice only (no BWT, no L10-11)
 };
 
 enum class StatsBlockKind : u8 {

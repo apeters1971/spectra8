@@ -1191,7 +1191,12 @@ Status decode_streams(const Cfg& cfg, ByteReader& r, u8* dst, usize n, int strid
 // arithmetic-coded streams. kind 5: static probability profile; kind 6: the
 // same with per-page lane modes (build_crystal_profile).
 void build_crystal_block(const u8* src, usize n, int level,
-                        std::vector<u8>& payload, u32 profile) {
+                        std::vector<u8>& payload, u32 profile,
+                        bool gpu_compatible) {
+  if (gpu_compatible) {
+    if (level > 9) level = 9;
+    if (level < 1) level = 1;
+  }
   payload.clear();
   payload.push_back(kCryVer);
   if (n < 64) {
@@ -1219,6 +1224,18 @@ void build_crystal_block(const u8* src, usize n, int level,
     payload.push_back(kCryStatic);
     const usize hdr = payload.size();
     build_crystal_static(src, n, level, stride, payload);
+    // GPU-compatible blocks stay on the lattice just built. The trial below
+    // can replace it with a BWT payload, which a lattice-only decoder cannot
+    // read.
+    if (gpu_compatible) {
+      if (payload.size() - hdr >= n) {
+        payload.clear();
+        payload.push_back(kCryVer);
+        payload.push_back(kCryStored);
+        payload.insert(payload.end(), src, src + n);
+      }
+      return;
+    }
     // Detection stage for the BWT text path: the transform plus an order-1
     // cost estimate. Only a predicted gain of >= kBwtGain over the lattice
     // size is worth the second static encode (and the ~2x slower decode of

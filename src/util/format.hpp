@@ -60,7 +60,9 @@ inline constexpr u8 kBlockSizeLog = 18;
 inline constexpr usize kBlockSize = usize{1} << kBlockSizeLog;
 
 // Allowed range for a configurable block size (bounds match-finder memory).
-inline constexpr int kMinBlockSizeLog = 14;  // 16 KiB
+// 12 is 4 KiB, used by `bench --crystal-pages` so a learned Crystal profile
+// can cover one small page without a per-block model header.
+inline constexpr int kMinBlockSizeLog = 12;  // 4 KiB
 inline constexpr int kMaxBlockSizeLog = 28;  // 256 MiB
 
 // Trailer magic for the seek table footer (last 8 bytes of the frame are

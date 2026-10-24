@@ -41,6 +41,7 @@
 #include "prism/bwt.hpp"
 #include "prism/bwt_decode.hpp"
 #include "util/byte_rle.hpp"
+#include "crystal/crystal.hpp"  // internal: stride scan for --crystal-pages
 #include "util/pack_filter.hpp"  // internal: dict / for / alp external staging
 #include "util/transform.hpp"    // internal: report the auto-detected filter
 
@@ -2756,11 +2757,13 @@ int run_verdict(double budget, std::size_t bytes, bool no_filter, bool no_rle,
 // over total time (single thread), so large files weigh more, as on disk.
 int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
                   spectra8::CodecMask auto_codecs, spectra8::CodecMask only_rows,
-                  int level, unsigned parallel, bool stats) {
+                  int level, unsigned parallel, bool stats, bool crystal_pages,
+                  int crystal_block_log) {
   namespace fs = std::filesystem;
   struct File {
     std::string name;
     std::vector<std::byte> data;
+    std::uint32_t profile_id = 0;  // learned Crystal profile, 0 if none
   };
   std::vector<File> files;
   std::error_code ec;
@@ -2787,6 +2790,35 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
   for (const File& f : files) {
     total_in += f.data.size();
     largest = std::max(largest, f.data.size());
+  }
+
+  // One profile per file, trained before the timed loop. The id travels in
+  // the frame; decode in this process still has the tables registered.
+  // Sample is the first 1 MiB, cut to a whole number of strides.
+  std::size_t profiles_trained = 0;
+  const bool train_pages =
+      crystal_pages &&
+      (only_rows & spectra8::codec_bit(spectra8::Codec::Crystal)) != 0;
+  if (train_pages) {
+    constexpr std::size_t kSampleCap = std::size_t{1} << 20;
+    const int train_level = level > 0 ? level : 5;
+    std::uint32_t next_id = 5;
+    for (File& f : files) {
+      if (f.data.size() < 64) continue;
+      const auto* bytes =
+          reinterpret_cast<const spectra8::detail::u8*>(f.data.data());
+      int stride = spectra8::detail::detect_stride(bytes, f.data.size());
+      if (stride < 1) stride = 1;
+      std::size_t n = std::min(f.data.size(), kSampleCap);
+      n -= n % static_cast<std::size_t>(stride);
+      if (n < static_cast<std::size_t>(stride)) continue;
+      if (!spectra8::train_and_register_profile(
+              next_id, std::span<const std::byte>(f.data.data(), n), stride,
+              train_level))
+        continue;
+      f.profile_id = next_id++;
+      ++profiles_trained;
+    }
   }
 
   struct Config {
@@ -2850,16 +2882,41 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
     }
   }
 
+  int page_blog = 12;
+  if (crystal_block_log != 0) page_blog = crystal_block_log;
+  if (page_blog < spectra8::kMinBlockLog) page_blog = spectra8::kMinBlockLog;
+  if (page_blog > spectra8::kMaxBlockLog) page_blog = spectra8::kMaxBlockLog;
+  const unsigned page_bytes = 1u << page_blog;
+  char page_size[16];
+  if (page_bytes >= (1u << 20))
+    std::snprintf(page_size, sizeof(page_size), "%u MiB", page_bytes >> 20);
+  else
+    std::snprintf(page_size, sizeof(page_size), "%u KiB", page_bytes >> 10);
+  char page_tag[16];
+  if (page_bytes >= (1u << 20))
+    std::snprintf(page_tag, sizeof(page_tag), " %um", page_bytes >> 20);
+  else
+    std::snprintf(page_tag, sizeof(page_tag), " %uk", page_bytes >> 10);
+
   std::printf("==============================================================================\n");
   std::printf(" spectra8 dir bench  (v%s)\n", std::string(spectra8::version()).c_str());
   if (parallel == 0) parallel = std::max(1u, std::thread::hardware_concurrency());
+  const char* filt_note = no_filter ? "off"
+                          : train_pages ? "on (off for crystal pages)"
+                                        : "on";
   std::printf("   %zu files, %.1f MiB total, largest %.1f KiB; %s; filters %s\n",
               files.size(), static_cast<double>(total_in) / 1048576.0,
               static_cast<double>(largest) / 1024.0,
               parallel <= 1 ? "single thread"
                             : (std::to_string(parallel) + " files in parallel").c_str(),
-              no_filter ? "off" : "on");
+              filt_note);
   std::printf("   dir: %s\n", dir.c_str());
+  if (train_pages) {
+    std::printf("   crystal pages: %s blocks, profile trained on %zu/%zu files\n",
+                page_size, profiles_trained, files.size());
+  } else if (crystal_block_log != 0) {
+    std::printf("   blocks: %s\n", page_size);
+  }
   std::printf("==============================================================================\n");
   std::printf(" %-24s %8s %8s %8s %11s %11s\n", "config", "out/in", "in/out", "out MiB",
               "comp MB/s", "dec MB/s");
@@ -2912,6 +2969,22 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
       p.filters = !no_filter;
       p.auto_min_gain_pct = auto_gain_pct;
       p.auto_codecs = c.mask;
+      // zstd and lzma reject a Spectra8 block size. Every other row honors
+      // --block-log. Crystal pages always set one (4 KiB unless overridden).
+      const bool accepts_block =
+          c.codec != spectra8::Codec::Zstd && c.codec != spectra8::Codec::Lzma;
+      if (accepts_block && (crystal_block_log != 0 ||
+                            (train_pages && c.codec == spectra8::Codec::Crystal)))
+        p.block_log = page_blog;
+      // Learned profile is fit to the raw bytes. A byte filter in front of
+      // it would feed the coder a different stream than the one it trained on.
+      if (train_pages && c.codec == spectra8::Codec::Crystal) {
+        p.filters = false;
+        if (f.profile_id != 0) {
+          p.profile = spectra8::Profile::Custom;
+          p.profile_id = f.profile_id;
+        }
+      }
       auto& comp = frames[i];
       comp.resize(spectra8::compress_bound(f.data.size(), c.codec));
       auto r = spectra8::compress(f.data, comp, p);
@@ -2935,8 +3008,13 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
     const std::string fail_name = failed && fail_idx.load() >= 0
                                       ? files[static_cast<std::size_t>(fail_idx.load())].name
                                       : std::string("?");
+    const bool page_row = train_pages && c.codec == spectra8::Codec::Crystal;
+    const bool show_block =
+        crystal_block_log != 0 && c.codec != spectra8::Codec::Zstd &&
+        c.codec != spectra8::Codec::Lzma;
     std::string label = c.label;
-    if (!no_filter) label += " +flt";
+    if (!no_filter && !page_row) label += " +flt";
+    if (page_row || show_block) label += page_tag;
     if (c.codec == spectra8::Codec::Auto) {
       char g[16];
       std::snprintf(g, sizeof(g), " g%d%%", auto_gain_pct);
@@ -2972,6 +3050,13 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
                 "       call single-threaded; comp/dec MB/s = total bytes over the wall time of\n"
                 "       the batch (aggregate throughput of a %u-reader process).\n",
                 parallel, parallel, parallel);
+  if (train_pages)
+    std::printf(" note: --crystal-pages trains one Crystal profile per file (stride scanned\n"
+                "       from the bytes, first 1 MiB) and compresses Crystal in %s blocks\n"
+                "       with filters off (--block-log overrides the 4 KiB default). The\n"
+                "       profile id is stored in the frame; this process still holds the\n"
+                "       tables, which is what the roundtrip checks.\n",
+                page_size);
   return 0;
 }
 

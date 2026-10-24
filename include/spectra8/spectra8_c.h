@@ -107,6 +107,9 @@ typedef struct spectra8_compress_options {
   /* Static probability profile for Crystal block coder (0 = dynamic / none) */
   spectra8_profile profile;
   unsigned profile_id;       /* 0 defaults to (unsigned)profile */
+  /* 0/1; Crystal static lattice only (no BWT text mode; levels 10-11 encode
+   * as level 9). Appended so a zero-initialized options struct stays off. */
+  int crystal_gpu;
 } spectra8_compress_options;
 
 #define SPECTRA8_CODEC_BIT(c) (1u << (unsigned)(c))

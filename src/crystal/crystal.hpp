@@ -57,8 +57,13 @@
 
 namespace spectra8::detail {
 
+// `gpu_compatible`: static lattice only. The BWT text trial is skipped, and
+// levels above 9 are encoded as level 9, so the payload is kCryStatic,
+// kCryStored, or (when `profile` is set) a profile block. A profile page
+// that escapes still takes the lattice path, not BWT or context mixing.
 void build_crystal_block(const u8* src, usize n, int level,
-                        std::vector<u8>& payload, u32 profile = 0);
+                        std::vector<u8>& payload, u32 profile = 0,
+                        bool gpu_compatible = false);
 
 // Record stride S in 1..16 (MDL over per-lane order-0 entropies).
 int detect_stride(const u8* src, usize n);

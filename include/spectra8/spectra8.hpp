@@ -66,12 +66,12 @@ inline constexpr int kNearOptLevel = 10;
 inline constexpr int kUltraLevel = 11;
 inline constexpr int kDefaultLevel = 6;
 
-// Block-size log2 bounds (16 KiB .. 256 MiB). 0 selects a default that grows
+// Block-size log2 bounds (4 KiB .. 256 MiB). 0 selects a default that grows
 // with the level: 256 KiB at levels 1-2, 1 MiB at 3-8, 2 MiB at 9, 4 MiB at
 // 10-11 (a larger match window is one of the strongest ratio levers). Inputs
 // no larger than one block are unaffected. Set block_log explicitly to pin a
 // size, e.g. 18 for the former across-the-board default.
-inline constexpr int kMinBlockLog = 14;
+inline constexpr int kMinBlockLog = 12;
 inline constexpr int kMaxBlockLog = 28;
 inline constexpr int kDefaultBlockLog = 18;
 // BWT mode is far more effective with large blocks (it sorts contexts within a
@@ -231,7 +231,7 @@ inline constexpr FilterMask kFilters64 =
 struct CompressParams {
   Codec codec = Codec::Beam;
   int level = kDefaultLevel;
-  int block_log = 0;            // 0 => default; otherwise clamped to [14, 24]
+  int block_log = 0;            // 0 => default; otherwise clamped to [12, 28]
   int threads = 1;             // <= 0 => auto (hardware concurrency); Spectra8 /
                                // Auto race pool (externals stay single-thread)
   // Auto only: size improvement (%) required to prefer a *slower* decoder
@@ -285,6 +285,13 @@ struct CompressParams {
                                // in Beam Ultra optimal parse and deep model search
   Profile profile = Profile::None; // static probability profile for Crystal coder (zero per-block header tax)
   std::uint32_t profile_id = 0;   // profile ID when profile != Profile::None (0 defaults to static_cast<uint32_t>(profile))
+  // Crystal only. Emit a payload a lattice decoder can read without the BWT
+  // or context-mixing paths: the BWT text trial is skipped, and levels 10-11
+  // are encoded as level 9. Blocks are the static lattice coder or stored
+  // bytes. A pre-trained profile still emits a profile block (same rANS
+  // step; the model is not in the block); a page that escapes the profile
+  // stays on the lattice path. Ignored for other codecs.
+  bool crystal_gpu = false;
 };
 
 struct DecompressParams {
