@@ -1338,7 +1338,7 @@ void build_crystal_block(const u8* src, usize n, int level,
   }
 }
 
-Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n) {
+Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu) {
   if (!data || len < 2) return Status::CorruptInput;
   if (data[0] != kCryVer) return Status::CorruptInput;
   if (data[1] == kCryStored) {
@@ -1348,7 +1348,7 @@ Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n) {
   }
   if (data[1] == kCryStatic) {
     if (n == 0) return Status::Ok;
-    return decode_crystal_static(data + 2, len - 2, dst, n);
+    return decode_crystal_static(data + 2, len - 2, dst, n, use_gpu);
   }
   if (data[1] == kCryBwt) {
     if (n == 0) return Status::Ok;
@@ -1356,7 +1356,7 @@ Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n) {
   }
   if (data[1] == kCryProfile || data[1] == kCryProfileLanes) {
     if (n == 0) return Status::Ok;
-    return decode_crystal_profile(data + 2, len - 2, dst, n, data[1] == kCryProfileLanes);
+    return decode_crystal_profile(data + 2, len - 2, dst, n, data[1] == kCryProfileLanes, use_gpu);
   }
   if ((data[1] != kCryCm && data[1] != kCryCmFlag) || len < 5) return Status::CorruptInput;
   const bool flag = data[1] == kCryCmFlag;

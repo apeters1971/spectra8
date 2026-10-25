@@ -523,18 +523,24 @@ set(SPECTRA8_SOURCES
   src/ext/lzma.cpp
   src/ext/filter_frame.cpp
   src/util/stats.cpp
+  src/gpu/crystal_gpu.cpp
   third_party/libsais/libsais.c)
 
 if(SPECTRA8_METAL_ENABLED)
-  list(APPEND SPECTRA8_SOURCES src/gpu/metal_lz.mm src/gpu/metal_h2d.mm)
+  list(APPEND SPECTRA8_SOURCES src/gpu/metal_lz.mm src/gpu/metal_h2d.mm src/gpu/metal_crystal.mm)
   list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_METAL SPECTRA8_HAVE_GPU)
 endif()
 if(SPECTRA8_HIP_ENABLED)
-  list(APPEND SPECTRA8_SOURCES src/gpu/hip_lz.cpp src/gpu/hip_h2d.cpp)
+  list(APPEND SPECTRA8_SOURCES src/gpu/hip_lz.cpp src/gpu/hip_h2d.cpp src/gpu/hip_crystal.cpp)
   list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_HIP SPECTRA8_HAVE_GPU)
 endif()
 if(SPECTRA8_CUDA_ENABLED)
   list(APPEND SPECTRA8_SOURCES src/gpu/cuda_h2d.cpp)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 70 75 80 86 89 90)
+  endif()
+  enable_language(CUDA)
+  list(APPEND SPECTRA8_SOURCES src/gpu/cuda_crystal.cu)
   list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_CUDA)
 endif()
 if(SPECTRA8_ZSTD_ENABLED)
@@ -570,12 +576,13 @@ if(SPECTRA8_LZMA_ENABLED)
 endif()
 if(SPECTRA8_METAL_ENABLED)
   # ARC for the Objective-C++ host files.
-  set_source_files_properties(src/gpu/metal_lz.mm src/gpu/metal_h2d.mm PROPERTIES
+  set_source_files_properties(src/gpu/metal_lz.mm src/gpu/metal_h2d.mm
+                              src/gpu/metal_crystal.mm PROPERTIES
     COMPILE_OPTIONS "-fobjc-arc")
 endif()
 if(SPECTRA8_HIP_ENABLED)
-  # Compile the kernel-bearing file with the HIP compiler.
-  set_source_files_properties(src/gpu/hip_lz.cpp PROPERTIES LANGUAGE HIP)
+  # Compile the kernel-bearing files with the HIP compiler.
+  set_source_files_properties(src/gpu/hip_lz.cpp src/gpu/hip_crystal.cpp PROPERTIES LANGUAGE HIP)
 endif()
 if(SPECTRA8_PRIVATE_FLAGS)
   target_compile_options(spectra8_objects PRIVATE ${SPECTRA8_PRIVATE_FLAGS})

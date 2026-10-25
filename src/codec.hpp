@@ -61,7 +61,8 @@ enum class StatsBlockKind : u8 {
 };
 
 struct DecodeParams {
-  int threads;  // <= 0 => auto
+  int threads;       // <= 0 => auto
+  bool crystal_gpu;  // static-lattice / profile blocks on Metal, CUDA, or HIP
 };
 
 // A seek-table entry: total serialized size of a block and its decoded size.

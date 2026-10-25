@@ -597,7 +597,7 @@ struct BlockRef {
 };
 
 Status decode_filtered_payload(BlockType codec, const u8* data, usize data_len,
-                               const BlockRef& b, u8* dst) {
+                               const BlockRef& b, u8* dst, bool crystal_gpu) {
   thread_local std::vector<u8> scratch, filtered;
   if (filter_is_framed(b.filter)) {
     // LZ/BWT decodes to the self-framed stream (its length came from the
@@ -615,7 +615,7 @@ Status decode_filtered_payload(BlockType codec, const u8* data, usize data_len,
                            b.filter_intermediate);
     else if (codec == BlockType::Crystal)
       st = decode_crystal_block(data, data_len, scratch.data(),
-                               b.filter_intermediate);
+                               b.filter_intermediate, crystal_gpu);
     else if (codec == BlockType::Flash)
       st = decode_flash_block(data, data_len, scratch.data(),
                               b.filter_intermediate);
@@ -646,7 +646,7 @@ Status decode_filtered_payload(BlockType codec, const u8* data, usize data_len,
                            b.filter_intermediate);
     else if (codec == BlockType::Crystal)
       st = decode_crystal_block(data, data_len, scratch.data(),
-                               b.filter_intermediate);
+                               b.filter_intermediate, crystal_gpu);
     else if (codec == BlockType::Flash)
       st = decode_flash_block(data, data_len, scratch.data(),
                               b.filter_intermediate);
@@ -679,7 +679,7 @@ Status decode_filtered_payload(BlockType codec, const u8* data, usize data_len,
   else if (codec == BlockType::Oracle)
     st = decode_oracle_block(data, data_len, scratch.data(), b.regen);
   else if (codec == BlockType::Crystal)
-    st = decode_crystal_block(data, data_len, scratch.data(), b.regen);
+    st = decode_crystal_block(data, data_len, scratch.data(), b.regen, crystal_gpu);
   else if (codec == BlockType::Flash)
     st = decode_flash_block(data, data_len, scratch.data(), b.regen);
   else if (codec == BlockType::Laser)
@@ -769,7 +769,7 @@ Status scan_block(ByteReader& r, bool has_bcsum, bool has_filters, usize out_off
   return Status::Ok;
 }
 
-Status decode_block_ref(const BlockRef& b, u8* dst) {
+Status decode_block_ref(const BlockRef& b, u8* dst, bool crystal_gpu) {
   Status st = Status::Ok;
   switch (b.type) {
     case BlockType::Stored:
@@ -784,56 +784,57 @@ Status decode_block_ref(const BlockRef& b, u8* dst) {
                                      b.regen);
       else
         st = decode_filtered_payload(BlockType::Compressed, b.data, b.data_len,
-                                     b, dst + b.out_off);
+                                     b, dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Bwt:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_bwt_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Bwt, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Mosaic:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_mosaic_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Mosaic, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Oracle:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_oracle_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Oracle, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Crystal:
       if (b.filter == Filter::None && !b.filter_rle)
-        st = decode_crystal_block(b.data, b.data_len, dst + b.out_off, b.regen);
+        st = decode_crystal_block(b.data, b.data_len, dst + b.out_off, b.regen,
+                                 crystal_gpu);
       else
         st = decode_filtered_payload(BlockType::Crystal, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Flash:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_flash_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Flash, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Laser:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_laser_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Laser, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
     case BlockType::Grating:
       if (b.filter == Filter::None && !b.filter_rle)
         st = decode_grating_block(b.data, b.data_len, dst + b.out_off, b.regen);
       else
         st = decode_filtered_payload(BlockType::Grating, b.data, b.data_len, b,
-                                     dst + b.out_off);
+                                     dst + b.out_off, crystal_gpu);
       break;
   }
   if (st == Status::Ok && b.has_hash) {
@@ -894,7 +895,7 @@ Status frame_decompress(const u8* src, usize n, u8* dst, usize dst_cap,
   std::atomic<int> err{static_cast<int>(Status::Ok)};
   parallel_for(refs.size(), dec_threads, [&](usize i) {
     if (err.load(std::memory_order_relaxed) != 0) return;
-    Status st = decode_block_ref(refs[i], dst);
+    Status st = decode_block_ref(refs[i], dst, p.crystal_gpu);
     if (st != Status::Ok) {
       int expected = 0;
       err.compare_exchange_strong(expected, static_cast<int>(st));
@@ -947,7 +948,7 @@ Status decode_block_at(const u8* src, usize n, usize index, u8* dst,
         s != Status::Ok)
       return s;
     if (br.regen > dst_cap) return Status::BufferTooSmall;
-    if (Status s = decode_block_ref(br, dst); s != Status::Ok) return s;
+    if (Status s = decode_block_ref(br, dst, false); s != Status::Ok) return s;
     written = br.regen;
     return Status::Ok;
   }
@@ -962,7 +963,7 @@ Status decode_block_at(const u8* src, usize n, usize index, u8* dst,
       return s;
     if (cur == index) {
       if (br.regen > dst_cap) return Status::BufferTooSmall;
-      if (Status s = decode_block_ref(br, dst); s != Status::Ok) return s;
+      if (Status s = decode_block_ref(br, dst, false); s != Status::Ok) return s;
       written = br.regen;
       return Status::Ok;
     }

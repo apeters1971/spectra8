@@ -631,7 +631,7 @@ Result<std::size_t> decompress(std::span<const std::byte> src,
                                const DecompressParams& params) noexcept {
   if (looks_like_spectra8(src)) {
     usize written = 0;
-    detail::DecodeParams dp{params.threads};
+    detail::DecodeParams dp{params.threads, params.gpu};
     Status st = detail::frame_decompress(
         reinterpret_cast<const u8*>(src.data()), src.size(),
         reinterpret_cast<u8*>(dst.data()), dst.size(), dp, written);

@@ -232,7 +232,9 @@ void usage(FILE* f) {
       "  Executables (ELF / Mach-O / PE, or x86 / AArch64 code) select lzma\n"
       "  level 9 with the matching BCJ filter.\n"
       "  --codec, --level, or --block-log keeps the choice you passed.\n"
-      "  --gpu                   Metal GPU match finder if available (Beam only)\n"
+      "  --gpu                   compress: Metal match finder (Beam).\n"
+      "                          decompress: Crystal lattice decode on\n"
+      "                          Metal, CUDA, or HIP when a device is present\n"
       "  --crystal-gpu           Crystal static lattice only (no BWT text mode;\n"
       "                          levels 10-11 encode as level 9). Implies --crystal.\n"
       "  --context-oracle        enable PAQ-style context cost modeling in Beam Ultra\n"
@@ -1287,6 +1289,7 @@ int main(int argc, char** argv) {
     output.resize(static_cast<size_t>(*cs));
     spectra8::DecompressParams dp;
     dp.threads = a.threads;
+    dp.gpu = a.gpu;
     auto r = spectra8::decompress(input, output, dp);
     if (!r) {
       std::fprintf(stderr, "spectra8: decompression failed: %s\n",

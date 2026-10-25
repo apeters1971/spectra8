@@ -296,6 +296,11 @@ struct CompressParams {
 
 struct DecompressParams {
   int threads = 1;  // <= 0 => auto (hardware concurrency); Spectra8 only
+  // Decode Crystal static-lattice and profile blocks on Metal (Mac), CUDA
+  // (NVIDIA), or HIP (AMD) when this build has that backend and a device is
+  // present. BWT, context mixing, and every other codec stay on the CPU.
+  // No device, or a device error, falls back to the CPU lattice loop.
+  bool gpu = false;
 };
 
 // One entry of a frame's seek table.

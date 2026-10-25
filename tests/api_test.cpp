@@ -38,6 +38,7 @@
 #include "util/pack_filter.hpp"
 #include "ext/filter_frame.hpp"
 #include "crystal/crystal.hpp"
+#include "gpu/crystal_gpu.hpp"
 #include "util/format.hpp"
 #include "flash/flash.hpp"
 #include "util/huffman.hpp"
@@ -4446,6 +4447,50 @@ void test_crystal_gpu_flag() {
   std::printf("  [crystal_gpu] lattice-only encoder flag passed\n");
 }
 
+void test_crystal_gpu_decode() {
+  if (!spectra8::detail::crystal_gpu_available()) {
+    std::printf("  [crystal_gpu_decode] no Metal/CUDA/HIP device; skip\n");
+    return;
+  }
+  const std::string text = crystal_prose(64 * 1024);
+  std::vector<uint8_t> records(64 * 1024);
+  for (size_t i = 0; i < records.size(); i += 4) {
+    records[i] = 0;  // constant lane
+    records[i + 1] = static_cast<uint8_t>(i);
+    records[i + 2] = static_cast<uint8_t>(3 + (i / 4));
+    records[i + 3] = static_cast<uint8_t>(200 - (i / 17));
+  }
+  const uint8_t* blobs[] = {reinterpret_cast<const uint8_t*>(text.data()), records.data()};
+  const size_t sizes[] = {text.size(), records.size()};
+  const char* tags[] = {"prose", "records"};
+  for (int i = 0; i < 2; ++i) {
+    auto src = bytes(std::vector<uint8_t>(blobs[i], blobs[i] + sizes[i]));
+    spectra8::CompressParams cp;
+    cp.codec = spectra8::Codec::Crystal;
+    cp.level = 5;
+    cp.crystal_gpu = true;
+    std::vector<std::byte> comp(spectra8::compress_bound(src.size(), cp.codec));
+    auto cr = spectra8::compress(src, comp, cp);
+    check(cr.ok(), std::string("crystal gpu decode compress ") + tags[i]);
+    if (!cr.ok()) continue;
+    comp.resize(cr.value);
+    const auto before = spectra8::detail::crystal_gpu_launches();
+    spectra8::DecompressParams gp;
+    gp.gpu = true;
+    std::vector<std::byte> got(src.size()), cpu(src.size());
+    auto gr = spectra8::decompress(comp, got, gp);
+    auto dr = spectra8::decompress(comp, cpu);
+    check(gr.ok() && dr.ok(), std::string("crystal gpu decode status ") + tags[i]);
+    check(gr.ok() && std::memcmp(got.data(), src.data(), src.size()) == 0,
+          std::string("crystal gpu decode matches input ") + tags[i]);
+    check(dr.ok() && std::memcmp(got.data(), cpu.data(), src.size()) == 0,
+          std::string("crystal gpu decode matches cpu ") + tags[i]);
+    check(spectra8::detail::crystal_gpu_launches() > before,
+          std::string("crystal gpu decode launched ") + tags[i]);
+  }
+  std::printf("  [crystal_gpu_decode] Metal/CUDA/HIP lattice decode matched the CPU\n");
+}
+
 void test_crystal_match_bypass() {
   std::string repetitive;
   for (int i = 0; i < 300; ++i) {
@@ -4846,6 +4891,7 @@ int main() {
   test_word_norm_filter();
   test_base64_filter();
   test_crystal_gpu_flag();
+  test_crystal_gpu_decode();
   test_crystal_match_bypass();
   test_fused_transforms();
   test_accelerated_bit_unpack();

@@ -107,7 +107,7 @@ Useful CMake configuration options:
 | `SPECTRA8_BZIP3` | `AUTO` | `AUTO`, `ON`, `OFF`, `SYSTEM`, or `BUNDLED` (LGPL, opt-in) |
 | `SPECTRA8_METAL` | `ON` on Apple | GPU match finder. The MSL kernel is compiled at runtime |
 | `SPECTRA8_HIP` | `OFF` | Same match finder for NVIDIA and AMD, via ROCm/HIP |
-| `SPECTRA8_CUDA` | `AUTO` | Host-to-device transport for the page pump. No decoder kernels |
+| `SPECTRA8_CUDA` | `AUTO` | Host-to-device transport for the page pump, and the Crystal lattice decoder when a device is present |
 | `SPECTRA8_NATIVE` | `OFF` | `-march=native` |
 | `SPECTRA8_LTO` | `OFF` | Link-time optimisation. Benchmark it; on some Apple Clang builds it slows compression |
 
@@ -128,6 +128,7 @@ With no `--codec`, the command-line tool samples the file:
 ```sh
 spectra8 -z --codec crystal -5 page.bin page.lhc4
 spectra8 -z --crystal-gpu -5 page.bin page.lhc4   # lattice only; levels 10–11 encode as level 9
+spectra8 -d --gpu page.lhc4 page.bin              # those blocks decode on Metal, CUDA, or HIP
 spectra8 -z --codec grating counts.i32 counts.lhc4
 spectra8 -z --laser -5 libfoo.so libfoo.lhc4
 spectra8 -z notes.txt notes.lhc4          # text: Prism, 128 MiB, word filter
@@ -324,7 +325,11 @@ cat app.log | spectra8 --logfile -c > app.l4l
 
 Part of Beam's encoder runs on the GPU. `--gpu --ultra` asks the device for the top few match candidates at each position. The CPU still runs the optimal parse, the entropy coder, and the frame. The improvement is moderate. On literal-heavy text and JSON the GPU finder can keep up with an all-core CPU search. On data with long matches the CPU chain finder often still produces the smaller file. `--gpu` on its own feeds a single best match into a greedy parse, which is the throughput path. In both cases the output is an ordinary Spectra8 frame, and the decoder is unchanged.
 
-Flash, Crystal, Prism, Mosaic, Oracle, and the rest of Beam stay on the CPU. Metal is the default on Apple. HIP (`-DSPECTRA8_HIP=ON`) is the same match finder for NVIDIA and AMD, and it has not been run on that hardware in this tree. The default `compress()` path stays on the CPU. The greedy GPU hash is not bit-deterministic, which is why `--gpu` is opt-in. The top-K search used by ultra is deterministic. `spectra8 bench --gpu` compares the CPU and GPU finders.
+Flash, Prism, Mosaic, Oracle, and the rest of Beam stay on the CPU. Metal is the default on Apple. HIP (`-DSPECTRA8_HIP=ON`) is the same match finder for NVIDIA and AMD, and it has not been run on that hardware in this tree. The default `compress()` path stays on the CPU. The greedy GPU hash is not bit-deterministic, which is why `--gpu` is opt-in. The top-K search used by ultra is deterministic. `spectra8 bench --gpu` compares the CPU and GPU finders.
+
+### Decoding
+
+`--crystal-gpu` keeps Crystal on the static lattice: the BWT trial is skipped, and levels 10–11 are encoded as level 9. `spectra8 -d --gpu` (`DecompressParams::gpu`) then decodes those lattice and profile blocks on Metal, CUDA, or HIP, one thread per rANS stream, with the same step as the CPU loop. BWT, context mixing, and every other codec stay on the CPU. If no device is present, decode uses the CPU loop.
 
 ### Page pump
 
@@ -358,7 +363,7 @@ Some useful command-line options are listed below. `spectra8 --help` is the full
 | `--auto-codecs=root` | Race zstd, Beam and Crystal |
 | `--auto-max-level` | Race each codec at its own highest effort |
 | `--seek-table`, `--block-crc`, `--content-crc` | Random access and checksums. Off by default. Spectra8 frames only |
-| `--gpu` | Beam match finding on the GPU, when the build has one |
+| `--gpu` | Compress: Beam match finding on the GPU. Decompress: Crystal lattice decode, when a device is present |
 | `--crystal-gpu` | Crystal static lattice only (no BWT; levels 10–11 encode as level 9) |
 
 Auto evaluates candidates in order of their nominal decompression speed, from fastest to slowest. The nominal rates, in MB/s, are zstd 2000, Beam 700, Crystal 300 (8 at levels 10–11), Mosaic 280, Laser 180, Prism 140, lzma 70, bzip3 16. A codec that decodes twice as slowly has to be `gain` percent smaller.
