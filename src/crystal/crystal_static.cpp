@@ -32,6 +32,7 @@
 //   filled before the rANS pass and skipped by it.
 #include "crystal/crystal.hpp"
 #include "gpu/crystal_gpu.hpp"
+#include "spectra8/crystal_decode.hpp"
 #include "util/transform.hpp"
 
 #include <algorithm>
@@ -3447,7 +3448,8 @@ void build_crystal_static(const u8* src, usize n, int level, int stride,
 
 static Status decode_crystal_streams(const Model& m, bool compact, const u8* tab,
                                      usize tab_bytes, const DecLane* lanes, bool trend, bool req,
-                                     int k, ByteReader& r, u8* dst, usize n, bool use_gpu) {
+                                     int k, ByteReader& r, u8* dst, usize n, bool use_gpu,
+                                     CrystalDecodePlan* plan) {
   const int stride = m.stride;
   usize lens[kMaxStreams];
   usize sum = 0;
@@ -3487,6 +3489,33 @@ static Status decode_crystal_streams(const Model& m, bool compact, const u8* tab
     shortest = min_of(shortest, st[s].len);
   }
   const usize S = static_cast<usize>(stride);
+  if (plan) {
+    if (compact || !tab || !tab_bytes || !lanes || !lanes[0].q || n > 0xffffffffu ||
+        off > 0xffffffffu || tab_bytes > 0xffffffffu || stride < 1 || stride > kCrystalGpuStreams)
+      return Status::InvalidArgument;
+    plan->n = static_cast<u32>(n);
+    plan->stride = static_cast<u32>(stride);
+    plan->k = static_cast<u32>(k);
+    plan->trend = trend ? 1u : 0u;
+    plan->req = req ? 1u : 0u;
+    plan->tab.assign(tab, tab + tab_bytes);
+    plan->q.assign(lanes[0].q, lanes[0].q + static_cast<usize>(stride) * 512u);
+    plan->bytes.assign(t.padded.data(), t.padded.data() + off);
+    plan->bytes_n = static_cast<u32>(off);
+    for (int l = 0; l < stride && l < kMaxLanes; ++l) {
+      plan->lane_sh[l] = lanes[l].sh;
+      plan->lane_mv[l] = lanes[l].mv;
+    }
+    const u8* base = t.padded.data();
+    for (int s = 0; s < k; ++s) {
+      const u8* start = st[s].d.p - 4;
+      plan->streams[s].in_off = static_cast<u32>(start - base);
+      plan->streams[s].in_len = static_cast<u32>(st[s].limit - start);
+      plan->streams[s].out_off = static_cast<u32>(st[s].out - dst);
+      plan->streams[s].out_len = static_cast<u32>(st[s].len);
+    }
+    return Status::Ok;
+  }
   // Dense tables only: the GPU kernel addresses the 5 KiB slot block. Compact
   // tables (an env override) stay on the CPU loop below.
   if (use_gpu && !compact && tab && tab_bytes && lanes && lanes[0].q && n <= 0xffffffffu &&
@@ -3541,11 +3570,19 @@ static Status decode_crystal_streams(const Model& m, bool compact, const u8* tab
 // raw: the verbatim section (the raw lanes' bytes), null when every lane is
 // coded (always for profiles).
 static Status decode_crystal_model_streams(const Model& m, int k, ByteReader& r, u8* dst,
-                                           usize n, const u8* raw, bool use_gpu) {
+                                           usize n, const u8* raw, bool use_gpu,
+                                           CrystalDecodePlan* plan) {
   const int stride = m.stride;
   if (!model_all_coded(m)) {
     fill_skipped_lanes(lane_modes_of(m), static_cast<usize>(stride), raw, dst, n);
-    if (m.nctx == 0) return Status::Ok;  // nothing coded: the streams are empty flushes
+    if (m.nctx == 0) {
+      if (plan) {
+        plan->n = static_cast<u32>(n);
+        plan->stride = static_cast<u32>(stride);
+        plan->k = 0;
+      }
+      return Status::Ok;  // nothing coded: the streams are empty flushes
+    }
   }
   DecTables& t = dec_tables();
   const bool compact = cry_compact_tables(m.nctx);
@@ -3568,10 +3605,11 @@ static Status decode_crystal_model_streams(const Model& m, int k, ByteReader& r,
     req |= lm.fa == kRecEq || lm.fb == kRecEq;
   }
   return decode_crystal_streams(m, compact, t.tab.data(), t.tab.size(), lanes, trend, req, k, r,
-                               dst, n, use_gpu);
+                               dst, n, use_gpu, plan);
 }
 
-Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool use_gpu) {
+Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool use_gpu,
+                            CrystalDecodePlan* plan) {
   ByteReader r(data, len);
   const int stride = r.byte();
   const int k = r.byte();
@@ -3589,7 +3627,7 @@ Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool u
     raw = r.take(raw_len);
     if (!raw) return Status::CorruptInput;
   }
-  return decode_crystal_model_streams(m, k, r, dst, n, raw, use_gpu);
+  return decode_crystal_model_streams(m, k, r, dst, n, raw, use_gpu, plan);
 }
 
 // ---------------------------------------------------------------------------
@@ -4352,7 +4390,7 @@ bool build_crystal_profile(const u8* src, usize n, u32 profile_id,
 }
 
 Status decode_crystal_profile(const u8* data, usize len, u8* dst, usize n, bool lane_modes,
-                             bool use_gpu) {
+                             bool use_gpu, CrystalDecodePlan* plan) {
   ByteReader r(data, len);
   u32 profile_id = r.byte();
   if (profile_id == 255) {
@@ -4363,6 +4401,7 @@ Status decode_crystal_profile(const u8* data, usize len, u8* dst, usize n, bool 
   auto h = get_static_profile_holder(profile_id);
   if (!h) return Status::CorruptInput;
   const usize W = profile_transform_width(h->transform);
+  if (plan && W) return Status::InvalidArgument;
   const u8* first = nullptr;
   if (W && n >= W) {
     first = r.take(W);
@@ -4371,7 +4410,7 @@ Status decode_crystal_profile(const u8* data, usize len, u8* dst, usize n, bool 
   Status st;
   if (!lane_modes) {
     st = decode_crystal_streams(h->model, h->compact, h->dec_tab.data(), h->dec_tab.size(),
-                                h->lanes.data(), h->trend, h->req, k, r, dst, n, use_gpu);
+                                h->lanes.data(), h->trend, h->req, k, r, dst, n, use_gpu, plan);
   } else {
     // The page's lane modes override the profile's descriptors: the
     // skipped lanes are filled before the rANS pass and the lockstep loop
@@ -4402,12 +4441,17 @@ Status decode_crystal_profile(const u8* data, usize len, u8* dst, usize n, bool 
       req |= lane.fa == kRecEq || lane.fb == kRecEq;
     }
     if (!any_coded) {
+      if (plan && k == 0) {
+        plan->n = static_cast<u32>(n);
+        plan->stride = static_cast<u32>(S);
+        plan->k = 0;
+      }
       st = k == 0 ? Status::Ok : Status::CorruptInput;
     } else if (k == 0) {
       st = Status::CorruptInput;
     } else {
       st = decode_crystal_streams(m, h->compact, h->dec_tab.data(), h->dec_tab.size(), lanes, trend,
-                                 req, k, r, dst, n, use_gpu);
+                                 req, k, r, dst, n, use_gpu, plan);
     }
   }
   if (st != Status::Ok || !W) return st;

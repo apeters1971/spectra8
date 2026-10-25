@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "spectra8/spectra8.hpp"
+#include "spectra8/crystal_decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -923,6 +924,19 @@ std::vector<std::uint8_t> export_profile_model(std::uint32_t profile_id) {
     out.clear();
   }
   return out;
+}
+
+Result<CrystalDecodePlan> prepare_crystal_decode(std::span<const std::byte> crystal_block,
+                                                 std::size_t decoded_size) noexcept {
+  if (crystal_block.size() < 2 || decoded_size > 0xffffffffu)
+    return {Status::InvalidArgument, {}};
+  CrystalDecodePlan plan;
+  plan.dst.assign(decoded_size, 0);
+  const auto st = detail::decode_crystal_block(
+      reinterpret_cast<const detail::u8*>(crystal_block.data()), crystal_block.size(),
+      plan.dst.data(), decoded_size, false, &plan);
+  if (st != Status::Ok) return {st, {}};
+  return {Status::Ok, std::move(plan)};
 }
 
 }  // namespace spectra8

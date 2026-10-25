@@ -296,10 +296,14 @@ struct CompressParams {
 
 struct DecompressParams {
   int threads = 1;  // <= 0 => auto (hardware concurrency); Spectra8 only
-  // Decode Crystal static-lattice and profile blocks on Metal (Mac), CUDA
-  // (NVIDIA), or HIP (AMD) when this build has that backend and a device is
-  // present. BWT, context mixing, and every other codec stay on the CPU.
-  // No device, or a device error, falls back to the CPU lattice loop.
+  // Host round-trip for Crystal static-lattice and profile blocks: the CPU
+  // parses the block, the device runs the rANS step, and the page is copied
+  // back. Off unless the caller sets it. A present Metal, CUDA, or HIP device
+  // does not select this path, and CompressParams::gpu does not either.
+  // To run the step inside your own kernel, prepare the block with
+  // prepare_crystal_decode and call crystal_decode_stream (crystal_decode.hpp).
+  // BWT, context mixing, and every other codec stay on the CPU. No device, or
+  // a device error, falls back to the CPU lattice loop.
   bool gpu = false;
 };
 

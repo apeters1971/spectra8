@@ -49,6 +49,7 @@ struct Args {
   bool filter_fallback = true;
   bool filter_sample_full = false;
   bool gpu = false;
+  bool decode_gpu = false;  // decompress: Crystal host round-trip; never implied
   bool context_oracle = false;
   bool crystal_gpu = false;
   spectra8::Codec codec = spectra8::Codec::Beam;
@@ -233,8 +234,10 @@ void usage(FILE* f) {
       "  level 9 with the matching BCJ filter.\n"
       "  --codec, --level, or --block-log keeps the choice you passed.\n"
       "  --gpu                   compress: Metal match finder (Beam).\n"
-      "                          decompress: Crystal lattice decode on\n"
-      "                          Metal, CUDA, or HIP when a device is present\n"
+      "                          Does not decode on the GPU.\n"
+      "  --decode-gpu            decompress only: Crystal lattice blocks are\n"
+      "                          copied to Metal, CUDA, or HIP and back.\n"
+      "                          Off unless this flag is passed.\n"
       "  --crystal-gpu           Crystal static lattice only (no BWT text mode;\n"
       "                          levels 10-11 encode as level 9). Implies --crystal.\n"
       "  --context-oracle        enable PAQ-style context cost modeling in Beam Ultra\n"
@@ -593,6 +596,7 @@ int parse_args(int argc, char** argv, Args& a) {
       else if (s == "--filter-full-sample") a.filter_sample_full = true;
       else if (s == "--no-filter-fallback") a.filter_fallback = false;
       else if (s == "--gpu") a.gpu = true;
+      else if (s == "--decode-gpu") a.decode_gpu = true;
       else if (s == "--crystal-gpu") {
         a.codec = spectra8::Codec::Crystal;
         a.codec_set = true;
@@ -1289,7 +1293,7 @@ int main(int argc, char** argv) {
     output.resize(static_cast<size_t>(*cs));
     spectra8::DecompressParams dp;
     dp.threads = a.threads;
-    dp.gpu = a.gpu;
+    dp.gpu = a.decode_gpu;
     auto r = spectra8::decompress(input, output, dp);
     if (!r) {
       std::fprintf(stderr, "spectra8: decompression failed: %s\n",

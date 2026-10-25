@@ -27,6 +27,7 @@
 #include "spectra8/spectra8.hpp"
 #include "spectra8/spectra8_c.h"
 #include "spectra8/page_service.hpp"
+#include "spectra8/crystal_decode.hpp"
 
 #include "prism/bwt.hpp"  // internal primitives, for direct unit tests
 #include "prism/bwt_cm.hpp"
@@ -4491,6 +4492,49 @@ void test_crystal_gpu_decode() {
   std::printf("  [crystal_gpu_decode] Metal/CUDA/HIP lattice decode matched the CPU\n");
 }
 
+void test_crystal_decode_from_device_function() {
+  using spectra8::detail::u8;
+  const std::size_t n = 64 * 1024;
+  std::vector<u8> src(n);
+  for (std::size_t i = 0; i < n; ++i)
+    src[i] = static_cast<u8>((i * 17u + (i / 8u) * 3u) & 255u);
+  std::vector<u8> payload;
+  spectra8::detail::build_crystal_block(src.data(), n, 5, payload, 0, true);
+  auto plan = spectra8::prepare_crystal_decode(
+      std::span<const std::byte>(reinterpret_cast<const std::byte*>(payload.data()), payload.size()),
+      n);
+  check(plan.ok(), "prepare_crystal_decode");
+  if (!plan) return;
+  if (plan.value.k == 0) {
+    check(plan.value.dst.size() == n && std::memcmp(plan.value.dst.data(), src.data(), n) == 0,
+          "stored page is already decoded");
+  } else {
+    std::vector<std::uint32_t> bad(plan.value.k, 0);
+    auto& p = plan.value;
+    for (std::uint32_t s = 0; s < p.k; ++s) {
+      spectra8::crystal_decode_stream(s, p.dst.data(), p.bytes.data(), p.tab.data(), p.q.data(),
+                                      p.lane_sh, p.lane_mv, p.streams[s], p.n, p.stride, p.trend,
+                                      p.req, p.bytes_n, bad.data());
+      check(bad[s] == 0, "crystal_decode_stream stayed inside its bytes");
+    }
+    check(std::memcmp(p.dst.data(), src.data(), n) == 0,
+          "crystal_decode_stream reproduced the page");
+  }
+
+  const std::string text = crystal_prose(32 * 1024);
+  std::vector<u8> bwt;
+  spectra8::detail::build_crystal_block(reinterpret_cast<const u8*>(text.data()), text.size(), 1,
+                                        bwt);
+  if (crystal_payload_kind(bwt) == kCryKindBwt) {
+    const auto rejected = spectra8::prepare_crystal_decode(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(bwt.data()), bwt.size()),
+        text.size());
+    check(rejected.status == spectra8::Status::InvalidArgument,
+          "BWT payload is not callable from the device step");
+  }
+  std::printf("  [crystal_decode_stream] device function matched the page\n");
+}
+
 void test_crystal_match_bypass() {
   std::string repetitive;
   for (int i = 0; i < 300; ++i) {
@@ -4892,6 +4936,7 @@ int main() {
   test_base64_filter();
   test_crystal_gpu_flag();
   test_crystal_gpu_decode();
+  test_crystal_decode_from_device_function();
   test_crystal_match_bypass();
   test_fused_transforms();
   test_accelerated_bit_unpack();

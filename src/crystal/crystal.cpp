@@ -14,6 +14,7 @@
 
 #include "crystal/crystal.hpp"
 #include "crystal/crystal_lstm.hpp"
+#include "spectra8/crystal_decode.hpp"
 #include "util/stats.hpp"
 
 #include <algorithm>
@@ -1338,26 +1339,47 @@ void build_crystal_block(const u8* src, usize n, int level,
   }
 }
 
-Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu) {
+Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu,
+                           CrystalDecodePlan* plan) {
   if (!data || len < 2) return Status::CorruptInput;
   if (data[0] != kCryVer) return Status::CorruptInput;
   if (data[1] == kCryStored) {
     if (len - 2 != n) return Status::CorruptInput;
     std::memcpy(dst, data + 2, n);
+    if (plan) {
+      plan->n = static_cast<u32>(n);
+      plan->k = 0;
+      plan->stride = 0;
+    }
     return Status::Ok;
   }
   if (data[1] == kCryStatic) {
-    if (n == 0) return Status::Ok;
-    return decode_crystal_static(data + 2, len - 2, dst, n, use_gpu);
+    if (n == 0) {
+      if (plan) {
+        plan->n = 0;
+        plan->k = 0;
+      }
+      return Status::Ok;
+    }
+    return decode_crystal_static(data + 2, len - 2, dst, n, use_gpu, plan);
   }
   if (data[1] == kCryBwt) {
+    if (plan) return Status::InvalidArgument;
     if (n == 0) return Status::Ok;
     return decode_crystal_bwt(data + 2, len - 2, dst, n);
   }
   if (data[1] == kCryProfile || data[1] == kCryProfileLanes) {
-    if (n == 0) return Status::Ok;
-    return decode_crystal_profile(data + 2, len - 2, dst, n, data[1] == kCryProfileLanes, use_gpu);
+    if (n == 0) {
+      if (plan) {
+        plan->n = 0;
+        plan->k = 0;
+      }
+      return Status::Ok;
+    }
+    return decode_crystal_profile(data + 2, len - 2, dst, n, data[1] == kCryProfileLanes, use_gpu,
+                                 plan);
   }
+  if (plan) return Status::InvalidArgument;
   if ((data[1] != kCryCm && data[1] != kCryCmFlag) || len < 5) return Status::CorruptInput;
   const bool flag = data[1] == kCryCmFlag;
   const int tier = data[2];

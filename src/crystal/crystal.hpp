@@ -55,6 +55,10 @@
 
 #include "util/common.hpp"
 
+namespace spectra8 {
+struct CrystalDecodePlan;
+}
+
 namespace spectra8::detail {
 
 // `gpu_compatible`: static lattice only. The BWT text trial is skipped, and
@@ -71,13 +75,15 @@ int detect_stride(const u8* src, usize n);
 // `use_gpu`: run static-lattice and profile blocks on Metal, CUDA, or HIP
 // when a device is present. BWT and context-mixing payloads stay on the CPU.
 // A missing device falls back to the CPU lattice loop.
-Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu = false);
+Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu = false,
+                           spectra8::CrystalDecodePlan* plan = nullptr);
 
 // Static lattice coder (fast decode), see crystal_static.cpp. Appends the
 // payload body after the (ver, kind) prefix; the decoder gets the body.
 void build_crystal_static(const u8* src, usize n, int level, int stride,
                          std::vector<u8>& payload);
-Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool use_gpu = false);
+Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool use_gpu = false,
+                            spectra8::CrystalDecodePlan* plan = nullptr);
 
 // Pre-trained static probability profiles for Crystal (zero header overhead, >1 GB/s decode).
 // Returns false, leaving `payload` untouched, when the profile is unknown or
@@ -89,7 +95,7 @@ Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool u
 bool build_crystal_profile(const u8* src, usize n, u32 profile_id,
                           std::vector<u8>& payload, bool& lane_modes);
 Status decode_crystal_profile(const u8* data, usize len, u8* dst, usize n, bool lane_modes,
-                            bool use_gpu = false);
+                            bool use_gpu = false, spectra8::CrystalDecodePlan* plan = nullptr);
 bool train_and_register_profile(u32 profile_id, const u8* sample, usize n, int stride, int level = 5);
 bool train_profile_model(const u8* sample, usize n, int stride, std::vector<u8>& out, int level = 5);
 bool register_profile_model(u32 profile_id, const u8* model_bytes, usize model_len);

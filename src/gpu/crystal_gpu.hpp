@@ -23,19 +23,14 @@
 
 #include <cstdint>
 
+#include "spectra8/crystal_decode_device.hpp"
+
 namespace spectra8::detail {
 
 inline constexpr int kCrystalGpuStreams = 16;
+static_assert(kCrystalGpuStreams == kCrystalDecodeStreams);
 
-// One interleaved rANS stream. `bytes[in_off, in_off + in_len)` are the real
-// stream bytes (the 4-byte coder state is the first four). The allocation
-// extends past in_len with the encoder's zero pad; `bytes_n` is that end.
-struct CrystalGpuStream {
-  std::uint32_t out_off = 0;
-  std::uint32_t out_len = 0;
-  std::uint32_t in_off = 0;
-  std::uint32_t in_len = 0;
-};
+using CrystalGpuStream = spectra8::CrystalDecodeStream;
 
 struct CrystalGpuJob {
   std::uint8_t* dst = nullptr;  // skipped lanes already filled
