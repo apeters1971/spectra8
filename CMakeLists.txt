@@ -55,6 +55,13 @@ set_property(CACHE SPECTRA8_CUDA PROPERTY STRINGS AUTO ON OFF)
 set(SPECTRA8_ZSTD "AUTO" CACHE STRING "Link zstd backend into libspectra8 (AUTO/ON/OFF)")
 set_property(CACHE SPECTRA8_ZSTD PROPERTY STRINGS AUTO ON OFF)
 
+# Optional OpenZL backend for Codec::OpenZl and CLI/bench comparison rows.
+# AUTO links OpenZL if found; ON requires it; OFF disables it. Same shape as
+# zstd: native frames, not part of the Auto race.
+set(SPECTRA8_OPENZL "AUTO" CACHE STRING
+  "Link OpenZL backend into libspectra8 (AUTO/ON/OFF)")
+set_property(CACHE SPECTRA8_OPENZL PROPERTY STRINGS AUTO ON OFF)
+
 # Optional liblzma backend for Codec::Lzma / Codec::Auto and CLI verdict rows.
 set(SPECTRA8_LZMA "AUTO" CACHE STRING
   "Link liblzma backend into libspectra8 (AUTO/ON/OFF)")
@@ -189,6 +196,65 @@ if(NOT SPECTRA8_ZSTD STREQUAL "OFF")
                         "config package, pkg-config, or system paths")
   else()
     message(STATUS "spectra8: zstd not found; Codec::Zstd unavailable")
+  endif()
+endif()
+
+# OpenZL (optional Codec::OpenZl comparison backend). Located the same way
+# as zstd: CMake config package, then pkg-config, then a bare header/library.
+set(SPECTRA8_OPENZL_ENABLED OFF)
+set(SPECTRA8_OPENZL_TARGET "")
+if(NOT SPECTRA8_OPENZL STREQUAL "OFF")
+  # OpenZL's exported target references zstd::libzstd and LZ4::lz4. zstd is
+  # resolved above; lz4 has to exist before find_package(openzl) or that
+  # package reports itself missing.
+  find_package(lz4 CONFIG QUIET)
+  find_package(openzl CONFIG QUIET)
+  if(openzl_FOUND)
+    if(TARGET OpenZL::openzl)
+      set(SPECTRA8_OPENZL_TARGET OpenZL::openzl)
+    elseif(TARGET openzl::openzl)
+      set(SPECTRA8_OPENZL_TARGET openzl::openzl)
+    elseif(TARGET openzl)
+      set(SPECTRA8_OPENZL_TARGET openzl)
+    endif()
+  endif()
+
+  if(NOT SPECTRA8_OPENZL_TARGET)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(OPENZL_PC QUIET IMPORTED_TARGET libopenzl)
+      if(NOT TARGET PkgConfig::OPENZL_PC)
+        pkg_check_modules(OPENZL_PC QUIET IMPORTED_TARGET openzl)
+      endif()
+      if(TARGET PkgConfig::OPENZL_PC)
+        set(SPECTRA8_OPENZL_TARGET PkgConfig::OPENZL_PC)
+      endif()
+    endif()
+  endif()
+
+  if(NOT SPECTRA8_OPENZL_TARGET)
+    find_path(OPENZL_INCLUDE_DIR NAMES openzl/zl_compress.h)
+    find_library(OPENZL_LIBRARY NAMES openzl libopenzl)
+    if(OPENZL_INCLUDE_DIR AND OPENZL_LIBRARY)
+      add_library(spectra8_openzl INTERFACE)
+      target_include_directories(spectra8_openzl INTERFACE ${OPENZL_INCLUDE_DIR})
+      target_link_libraries(spectra8_openzl INTERFACE ${OPENZL_LIBRARY})
+      # A static libopenzl needs libzstd. The shared library records it itself.
+      if(SPECTRA8_ZSTD_TARGET)
+        target_link_libraries(spectra8_openzl INTERFACE ${SPECTRA8_ZSTD_TARGET})
+      endif()
+      set(SPECTRA8_OPENZL_TARGET spectra8_openzl)
+    endif()
+  endif()
+
+  if(SPECTRA8_OPENZL_TARGET)
+    set(SPECTRA8_OPENZL_ENABLED ON)
+    message(STATUS "spectra8: OpenZL found; Codec::OpenZl enabled (${SPECTRA8_OPENZL_TARGET})")
+  elseif(SPECTRA8_OPENZL STREQUAL "ON")
+    message(FATAL_ERROR "spectra8: SPECTRA8_OPENZL=ON but OpenZL was not found via "
+                        "config package, pkg-config, or system paths")
+  else()
+    message(STATUS "spectra8: OpenZL not found; Codec::OpenZl unavailable")
   endif()
 endif()
 
@@ -519,9 +585,11 @@ set(SPECTRA8_SOURCES
   src/spectra8.cpp
   src/page_service.cpp
   src/ext/zstd.cpp
+  src/ext/openzl.cpp
   src/ext/bzip3.cpp
   src/ext/lzma.cpp
   src/ext/filter_frame.cpp
+  src/record_front.cpp
   src/util/stats.cpp
   src/gpu/crystal_gpu.cpp
   third_party/libsais/libsais.c)
@@ -546,6 +614,9 @@ endif()
 if(SPECTRA8_ZSTD_ENABLED)
   list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_ZSTD)
 endif()
+if(SPECTRA8_OPENZL_ENABLED)
+  list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_OPENZL)
+endif()
 if(SPECTRA8_BZIP3_ENABLED)
   list(APPEND SPECTRA8_PRIVATE_DEFS SPECTRA8_HAVE_BZIP3)
 endif()
@@ -565,6 +636,10 @@ if(SPECTRA8_ZSTD_ENABLED)
   # shared/static targets below.
   target_link_libraries(spectra8_objects PRIVATE
     $<BUILD_INTERFACE:${SPECTRA8_ZSTD_TARGET}>)
+endif()
+if(SPECTRA8_OPENZL_ENABLED)
+  target_link_libraries(spectra8_objects PRIVATE
+    $<BUILD_INTERFACE:${SPECTRA8_OPENZL_TARGET}>)
 endif()
 if(SPECTRA8_BZIP3_ENABLED AND SPECTRA8_BZIP3_TARGET)
   target_link_libraries(spectra8_objects PRIVATE
@@ -619,6 +694,11 @@ foreach(tgt spectra8 spectra8_static)
       $<BUILD_INTERFACE:${SPECTRA8_ZSTD_TARGET}>)
     target_compile_definitions(${tgt} PRIVATE SPECTRA8_HAVE_ZSTD)
   endif()
+  if(SPECTRA8_OPENZL_ENABLED)
+    target_link_libraries(${tgt} PRIVATE
+      $<BUILD_INTERFACE:${SPECTRA8_OPENZL_TARGET}>)
+    target_compile_definitions(${tgt} PRIVATE SPECTRA8_HAVE_OPENZL)
+  endif()
   if(SPECTRA8_BZIP3_ENABLED)
     target_compile_definitions(${tgt} PRIVATE SPECTRA8_HAVE_BZIP3)
     if(SPECTRA8_BZIP3_TARGET)
@@ -671,6 +751,11 @@ if(SPECTRA8_BUILD_CLI)
     target_link_libraries(spectra8_cli PRIVATE
       $<BUILD_INTERFACE:${SPECTRA8_ZSTD_TARGET}>)
     target_compile_definitions(spectra8_cli PRIVATE SPECTRA8_HAVE_ZSTD)
+  endif()
+  if(SPECTRA8_OPENZL_ENABLED)
+    target_link_libraries(spectra8_cli PRIVATE
+      $<BUILD_INTERFACE:${SPECTRA8_OPENZL_TARGET}>)
+    target_compile_definitions(spectra8_cli PRIVATE SPECTRA8_HAVE_OPENZL)
   endif()
   if(SPECTRA8_BZIP3_ENABLED)
     target_compile_definitions(spectra8_cli PRIVATE SPECTRA8_HAVE_BZIP3)

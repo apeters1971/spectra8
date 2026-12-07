@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "spectra8/spectra8.hpp"
+#include "spectra8/record_front.hpp"
 #include "spectra8/spectra8_c.h"
 #include "spectra8/page_service.hpp"
 #include "spectra8/crystal_decode.hpp"
@@ -426,6 +427,26 @@ void test_c_abi() {
               odw == d.size() &&
               std::memcmp(zo.data(), d.data(), d.size()) == 0,
           "c-abi: zstd roundtrip");
+  }
+  if (spectra8_codec_available(SPECTRA8_CODEC_OPENZL)) {
+    size_t ob = spectra8_compress_bound_codec(d.size(), SPECTRA8_CODEC_OPENZL);
+    std::vector<uint8_t> oc(ob);
+    size_t ow = 0;
+    check(spectra8_compress_ex(d.data(), d.size(), oc.data(), oc.size(),
+                                SPECTRA8_CODEC_OPENZL, 3, &ow) == SPECTRA8_OK,
+          "c-abi: openzl compress_ex");
+    oc.resize(ow);
+    uint64_t ocs = 0;
+    check(spectra8_frame_content_size(oc.data(), oc.size(), &ocs) == 1 &&
+              ocs == d.size(),
+          "c-abi: openzl content size");
+    std::vector<uint8_t> oo(d.size());
+    size_t odw = 0;
+    check(spectra8_decompress(oc.data(), oc.size(), oo.data(), oo.size(),
+                               &odw) == SPECTRA8_OK &&
+              odw == d.size() &&
+              std::memcmp(oo.data(), d.data(), d.size()) == 0,
+          "c-abi: openzl roundtrip");
   }
 }
 
@@ -2385,6 +2406,7 @@ void test_unified_codecs() {
     check(fails.load() == 0, "codec: concurrent laser compress");
   }
   roundtrip(spectra8::Codec::Zstd, "zstd");
+  roundtrip(spectra8::Codec::OpenZl, "openzl");
 
   // Peaked integer columns: width 2/4 plus an escape tail, the case Grating
   // codes as whole scalars rather than bytes.
@@ -3412,7 +3434,7 @@ void test_unified_codecs() {
       auto csrc = bytes(col);
       for (spectra8::Codec c : {spectra8::Codec::Beam, spectra8::Codec::Prism,
                                  spectra8::Codec::Crystal, spectra8::Codec::Flash,
-                                 spectra8::Codec::Zstd}) {
+                                 spectra8::Codec::Zstd, spectra8::Codec::OpenZl}) {
         if (!spectra8::codec_available(c)) continue;
         spectra8::CompressParams p;
         p.codec = c;
@@ -4030,8 +4052,8 @@ void test_digit_norm_filter() {
 
     for (spectra8::Codec c : {spectra8::Codec::Beam, spectra8::Codec::Prism,
                                spectra8::Codec::Crystal, spectra8::Codec::Flash,
-                               spectra8::Codec::Zstd, spectra8::Codec::Bzip3,
-                               spectra8::Codec::Lzma}) {
+                               spectra8::Codec::Zstd, spectra8::Codec::OpenZl,
+                               spectra8::Codec::Bzip3, spectra8::Codec::Lzma}) {
       if (!spectra8::codec_available(c)) continue;
       spectra8::CompressParams p;
       p.codec = c;
@@ -4178,8 +4200,8 @@ void test_word_norm_filter() {
 
     for (spectra8::Codec c : {spectra8::Codec::Beam, spectra8::Codec::Prism,
                                spectra8::Codec::Crystal, spectra8::Codec::Flash,
-                               spectra8::Codec::Zstd, spectra8::Codec::Bzip3,
-                               spectra8::Codec::Lzma}) {
+                               spectra8::Codec::Zstd, spectra8::Codec::OpenZl,
+                               spectra8::Codec::Bzip3, spectra8::Codec::Lzma}) {
       if (!spectra8::codec_available(c)) continue;
       spectra8::CompressParams p;
       p.codec = c;
@@ -4300,8 +4322,8 @@ void test_base64_filter() {
 
     for (spectra8::Codec c : {spectra8::Codec::Beam, spectra8::Codec::Prism,
                                spectra8::Codec::Crystal, spectra8::Codec::Flash,
-                               spectra8::Codec::Zstd, spectra8::Codec::Bzip3,
-                               spectra8::Codec::Lzma}) {
+                               spectra8::Codec::Zstd, spectra8::Codec::OpenZl,
+                               spectra8::Codec::Bzip3, spectra8::Codec::Lzma}) {
       if (!spectra8::codec_available(c)) continue;
       spectra8::CompressParams p;
       p.codec = c;
@@ -4889,6 +4911,111 @@ void test_context_oracle() {
   }
 }
 
+void test_openzl_learn() {
+  check(!spectra8::openzl_register_model(0, std::span<const std::byte>{}),
+        "openzl model id 0 is rejected");
+  check(spectra8::openzl_train_model({}, 4).empty(), "openzl train rejects an empty sample");
+  check(spectra8::openzl_train_model(std::vector<std::byte>(8), 3).empty(),
+        "openzl train rejects a width that is not 1, 2, 4, or 8");
+  if (!spectra8::codec_available(spectra8::Codec::OpenZl)) return;
+
+  std::vector<std::byte> sample(32 * 1024);
+  for (std::size_t i = 0; i < sample.size(); i += 4) {
+    const std::uint32_t v = static_cast<std::uint32_t>(i / 4);
+    std::memcpy(sample.data() + i, &v, 4);
+  }
+  const auto model = spectra8::openzl_train_model(sample, 4);
+  if (model.empty()) {
+    // The trainer is the zli binary, which is not part of libopenzl.
+    spectra8::CompressParams missing;
+    missing.codec = spectra8::Codec::OpenZl;
+    missing.openzl_model_id = 7;
+    std::vector<std::byte> dst(spectra8::compress_bound(sample.size()));
+    check(spectra8::compress(sample, dst, missing).status == spectra8::Status::InvalidArgument,
+          "unregistered openzl model is rejected");
+    return;
+  }
+  check(spectra8::openzl_register_model(
+            7, std::span<const std::byte>(reinterpret_cast<const std::byte*>(model.data()),
+                                          model.size())),
+        "register trained openzl compressor");
+  const auto exported = spectra8::openzl_export_model(7);
+  check(exported == model, "export trained openzl compressor");
+
+  std::size_t need = 0;
+  check(spectra8_openzl_export_model(7, nullptr, &need) == 1, "c export size query");
+  check(need == model.size(), "c export size matches");
+
+  spectra8::CompressParams trained;
+  trained.codec = spectra8::Codec::OpenZl;
+  trained.openzl_model_id = 7;
+  trained.filters = true;
+  std::vector<std::byte> dst(spectra8::compress_bound(sample.size()));
+  check(spectra8::compress(sample, dst, trained).status == spectra8::Status::InvalidArgument,
+        "trained openzl model does not combine with the byte filter");
+  trained.filters = false;
+  const auto comp = spectra8::compress(sample, dst, trained);
+  check(comp.ok() && comp.value > 0 && comp.value < sample.size(),
+        "trained openzl model compresses the ramp");
+  std::vector<std::byte> out(sample.size());
+  const auto dec = spectra8::decompress(std::span<const std::byte>(dst.data(), comp.value), out);
+  check(dec.ok() && out == sample, "trained openzl model round-trips");
+
+  spectra8::CompressParams unknown;
+  unknown.codec = spectra8::Codec::OpenZl;
+  unknown.openzl_model_id = 99;
+  check(spectra8::compress(sample, dst, unknown).status == spectra8::Status::InvalidArgument,
+        "unknown openzl model id is rejected");
+}
+
+void test_record_front() {
+  spectra8::RecordLayout layout = spectra8::record_front_sao_layout();
+  constexpr int kRec = 200;
+  std::vector<std::byte> src(layout.header_size + static_cast<std::size_t>(kRec) * 28);
+  // A short header and trending columns, so the split has something to keep.
+  for (std::size_t i = 0; i < layout.header_size; ++i)
+    src[i] = static_cast<std::byte>(i + 1);
+  std::byte* body = src.data() + layout.header_size;
+  for (int r = 0; r < kRec; ++r) {
+    const double ra = 0.1 + r * 1e-4;
+    const double dec = -0.4 + (r % 7) * 1e-3;
+    const std::uint16_t spec = static_cast<std::uint16_t>(0x4140 + (r % 5));
+    const std::int16_t mag = static_cast<std::int16_t>(400 + (r % 11));
+    const float xrpm = 1e-5f * static_cast<float>(r % 9);
+    const float xdpm = -2e-5f * static_cast<float>(r % 4);
+    std::memcpy(body, &ra, 8);
+    std::memcpy(body + 8, &dec, 8);
+    std::memcpy(body + 16, &spec, 2);
+    std::memcpy(body + 18, &mag, 2);
+    std::memcpy(body + 20, &xrpm, 4);
+    std::memcpy(body + 24, &xdpm, 4);
+    body += 28;
+  }
+  const std::size_t bound = spectra8::record_front_bound(src.size(), layout);
+  check(bound >= src.size(), "record front bound covers the input");
+  std::vector<std::byte> comp(bound);
+  spectra8::RecordFrontInfo info;
+  auto c = spectra8::record_front_compress(src, comp, layout, &info);
+  check(c.ok(), "record front compress");
+  if (!c.ok()) return;
+  check(info.records == static_cast<std::size_t>(kRec), "record front record count");
+  check(info.columns.size() == 6, "record front six columns");
+  check(c.value < src.size(), "record front shrinks the synthetic catalog");
+  std::vector<std::byte> back(src.size());
+  auto d = spectra8::record_front_decompress({comp.data(), c.value}, back);
+  check(d.ok() && d.value == src.size() && back == src, "record front roundtrip");
+
+  spectra8::RecordLayout bad{28, {}};
+  check(spectra8::record_front_compress(src, comp, bad).status ==
+            spectra8::Status::InvalidArgument,
+        "record front rejects an empty layout");
+  std::vector<std::byte> junk(8);
+  check(spectra8::record_front_decompress(junk, back).status == spectra8::Status::BadMagic,
+        "record front rejects a foreign frame");
+  std::printf("  [record_front] %zu -> %zu (%.3fx)\n", src.size(), c.value,
+              static_cast<double>(src.size()) / c.value);
+}
+
 }  // namespace
 
 int main() {
@@ -4942,6 +5069,8 @@ int main() {
   test_accelerated_bit_unpack();
   test_bitround_filter();
   test_unified_codecs();
+  test_openzl_learn();
+  test_record_front();
   test_gpu_path();
   test_page_pump();
 

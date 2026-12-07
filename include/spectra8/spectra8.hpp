@@ -16,7 +16,7 @@
 //
 // Public C++20 API. Native codecs emit the Spectra8 container (ASCII magic
 // "LHC4"); optional external backends emit their own native frames (zstd /
-// bzip3 / xz). decompress() auto-detects the frame type by magic.
+// OpenZL / bzip3 / xz). decompress() auto-detects the frame type by magic.
 #ifndef SPECTRA8_SPECTRA8_HPP
 #define SPECTRA8_SPECTRA8_HPP
 
@@ -34,7 +34,7 @@ namespace spectra8 {
 enum class Status : std::uint8_t {
   Ok = 0,
   BufferTooSmall,    // destination span cannot hold the result
-  BadMagic,          // input magic is not LHC4 / zstd / bzip3 / xz / L4EF
+  BadMagic,          // input magic is not LHC4 / zstd / OpenZL / bzip3 / xz / L4EF
   UnsupportedVersion,
   CorruptInput,      // malformed / truncated stream
   ChecksumMismatch,  // frame content checksum did not match
@@ -81,11 +81,13 @@ inline constexpr int kDefaultBlockLog = 18;
 // parallelism or determinism.
 inline constexpr int kBwtDefaultBlockLog = 22;
 
-// Compression backend. Beam/Prism emit Spectra8 frames; Zstd/Bzip3/Lzma emit their
-// native frames (interoperable with the stock CLI tools). Auto races the
+// Compression backend. Beam/Prism emit Spectra8 frames; Zstd/OpenZl/Bzip3/Lzma
+// emit their native frames (zstd and xz are interoperable with the stock CLI
+// tools; OpenZL frames are readable by the OpenZL library). Auto races the
 // available codecs at `level` (or each codec's max effort when
 // auto_max_level) and keeps a decode-speed-aware winner (see
-// auto_min_gain_pct). Optional backends depend on build-time linking — check
+// auto_min_gain_pct). OpenZl is a comparison codec and is not raced.
+// Optional backends depend on build-time linking — check
 // codec_available() before requesting them.
 enum class Codec : std::uint8_t {
   Beam = 0,     // LZ77 + recent-offset cache, Huffman/ANS streams; L11 = "Beam
@@ -106,10 +108,13 @@ enum class Codec : std::uint8_t {
   Laser = 10,   // LZMA2-class binary compressor with decoupled range decoder
   Grating = 11, // order-0 integer rANS: one spectrum, escape for the tail.
                 // No levels; 4 states, or 8 once a column has >= 4096 symbols.
+  OpenZl = 12,  // native OpenZL frame (optional). Comparison codec, not raced
+                // by Auto. Levels follow OpenZL's zstd-style scale, clamped
+                // to 1..22.
 };
 
 // True when the library can compress/decompress with `c`.
-// Beam/Prism/Mosaic/Oracle/Crystal/Flash/Auto are always available; Zstd/Bzip3/Lzma depend on
+// Beam/Prism/Mosaic/Oracle/Crystal/Flash/Auto are always available; Zstd/OpenZl/Bzip3/Lzma depend on
 // optional link-time dependencies.
 [[nodiscard]] bool codec_available(Codec c) noexcept;
 
@@ -292,6 +297,10 @@ struct CompressParams {
   // step; the model is not in the block); a page that escapes the profile
   // stays on the lattice path. Ignored for other codecs.
   bool crystal_gpu = false;
+  // OpenZL only. 0 compresses with the generic serial graph. A non-zero id
+  // compresses with the compressor registered by openzl_register_model (the
+  // serialized result of `zli train`). Ignored for other codecs.
+  std::uint32_t openzl_model_id = 0;
 };
 
 struct DecompressParams {
@@ -503,6 +512,25 @@ void set_thread_profile(Profile profile) noexcept;
 
 // Exports an already-registered or builtin profile model to serialized bytes.
 [[nodiscard]] std::vector<std::uint8_t> export_profile_model(std::uint32_t profile_id);
+
+// Train an OpenZL compressor on one numeric column and return the serialized
+// compressor (`zli train --profile` for element width 1, 2, 4, or 8). Empty
+// when OpenZL is not linked, `width` is not one of those sizes, the sample is
+// empty or not a whole number of elements, or the `zli` trainer is not
+// available. The trainer is the `zli` binary from SPECTRA8_ZLI or from PATH.
+[[nodiscard]] std::vector<std::uint8_t> openzl_train_model(
+    std::span<const std::byte> sample, int width);
+
+// Registers that serialized compressor under `id` (any non-zero id). Compress
+// later with CompressParams::codec = Codec::OpenZl and openzl_model_id = id.
+// The frame stays a normal OpenZL frame.
+[[nodiscard]] bool openzl_register_model(
+    std::uint32_t id, std::span<const std::byte> model_bytes) noexcept;
+
+[[nodiscard]] std::vector<std::uint8_t> openzl_export_model(std::uint32_t id);
+
+[[nodiscard]] bool openzl_train_and_register(
+    std::uint32_t id, std::span<const std::byte> sample, int width);
 
 }  // namespace spectra8
 

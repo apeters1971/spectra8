@@ -22,6 +22,7 @@
 #include "util/pack_filter.hpp"
 #include "ext/bzip3.hpp"
 #include "ext/lzma.hpp"
+#include "ext/openzl.hpp"
 #include "ext/zstd.hpp"
 #include "util/format.hpp"
 #include "util/stats.hpp"
@@ -170,6 +171,8 @@ Result<std::size_t> backend_compress(Codec codec, std::span<const std::byte> src
   switch (codec) {
     case Codec::Zstd:
       return zstd_compress(src, dst, level);
+    case Codec::OpenZl:
+      return openzl_compress(src, dst, level);
     case Codec::Bzip3:
       return bzip3_compress_payload(src, dst, block_log);
     case Codec::Lzma:
@@ -185,6 +188,9 @@ Result<std::size_t> backend_decompress(Codec codec, std::span<const std::byte> s
     case Codec::Zstd:
       if (!zstd_available()) return {Status::UnsupportedVersion, 0};
       return zstd_decompress(src, dst);
+    case Codec::OpenZl:
+      if (!openzl_available()) return {Status::UnsupportedVersion, 0};
+      return openzl_decompress(src, dst);
     case Codec::Bzip3:
       if (!bzip3_available()) return {Status::UnsupportedVersion, 0};
       if (looks_like_bzip3(src)) return bzip3_decompress(src, dst);
@@ -253,9 +259,10 @@ Result<std::size_t> compress_stage_to_vec(Codec codec, const ExternalStage& stag
                                           int block_log, std::vector<std::byte>& out) {
   thread_local std::vector<u8> payload;
   const std::size_t bound =
-      (codec == Codec::Zstd)    ? zstd_compress_bound(stage.codec_len)
-      : (codec == Codec::Lzma)  ? lzma_compress_bound(stage.codec_len)
-                                : bzip3_compress_bound(stage.codec_len);
+      (codec == Codec::Zstd)     ? zstd_compress_bound(stage.codec_len)
+      : (codec == Codec::OpenZl) ? openzl_compress_bound(stage.codec_len)
+      : (codec == Codec::Lzma)   ? lzma_compress_bound(stage.codec_len)
+                                 : bzip3_compress_bound(stage.codec_len);
   payload.resize(bound);
   const auto backend = backend_compress(
       codec,
@@ -333,6 +340,8 @@ std::size_t l4ef_compress_bound(std::size_t src_size, Codec codec) noexcept {
   std::size_t payload_bound = src_size + src_size / 8 + 64;
   if (codec == Codec::Zstd && zstd_available())
     payload_bound = zstd_compress_bound(src_size);
+  else if (codec == Codec::OpenZl && openzl_available())
+    payload_bound = openzl_compress_bound(src_size);
   else if (codec == Codec::Bzip3 && bzip3_available())
     payload_bound = bzip3_compress_bound(src_size);
   else if (codec == Codec::Lzma && lzma_available())

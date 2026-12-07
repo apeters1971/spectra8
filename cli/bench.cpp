@@ -44,6 +44,7 @@
 #include "crystal/crystal.hpp"  // internal: stride scan for --crystal-pages
 #include "util/pack_filter.hpp"  // internal: dict / for / alp external staging
 #include "util/transform.hpp"    // internal: report the auto-detected filter
+#include "ext/openzl.hpp"
 
 #ifdef SPECTRA8_HAVE_ZSTD
 #include <zstd.h>
@@ -2074,6 +2075,38 @@ int run_verdict(double budget, std::size_t bytes, bool no_filter, bool no_rle,
   }
 #endif
 
+  // OpenZL: generic serial compressor (ZL_CCtx_compress), levels on the same
+  // 1..22 scale as zstd. Rows go through the library so a missing link prints
+  // n/a instead of failing the table.
+  if (only_rows & spectra8::codec_bit(spectra8::Codec::OpenZl)) {
+    const bool have = spectra8::codec_available(spectra8::Codec::OpenZl);
+    const int openzl_max = spectra8::detail::openzl_max_level();
+    auto run_openzl = [&](int level) -> bool {
+      char stem[24];
+      std::snprintf(stem, sizeof(stem), "openzl   L%d", level);
+      if (!have) {
+        char label[32];
+        std::snprintf(label, sizeof(label), "%s%s", stem, flt_sfx);
+        print_verdict_na(label, paired);
+        return true;
+      }
+      spectra8::CompressParams p;
+      p.level = level;
+      p.codec = spectra8::Codec::OpenZl;
+      p.filters = false;
+      return run_spectra8_row(stem, p);
+    };
+    if (full && have) {
+      for (int l = 1; l <= openzl_max; ++l)
+        if (!run_openzl(l)) return 1;
+    } else {
+      if (!run_openzl(openzl_max)) return 1;
+      if (!run_openzl(9)) return 1;
+      if (!run_openzl(5)) return 1;
+      if (!run_openzl(1)) return 1;
+    }
+  }
+
   auto run_bwt_level = [&](int level, int block_log = 0,
                            const char* label_stem = nullptr) -> bool {
     if (!(only_rows & spectra8::codec_bit(spectra8::Codec::Prism))) return true;
@@ -2838,6 +2871,8 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
         {"spectra8 Flash L5", spectra8::Codec::Flash, 5},
         {"zstd     L5", spectra8::Codec::Zstd, 5},
         {"zstd     L19", spectra8::Codec::Zstd, 19},
+        {"openzl   L5", spectra8::Codec::OpenZl, 5},
+        {"openzl   L19", spectra8::Codec::OpenZl, 19},
         {"spectra8 Beam L1", spectra8::Codec::Beam, 1},
         {"spectra8 Beam L5", spectra8::Codec::Beam, 5},
         {"spectra8 Prism L5", spectra8::Codec::Prism, 5},
@@ -2860,7 +2895,8 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
     // own level, lzma clamps to preset 9, bzip3 ignores it).
     const struct { const char* stem; spectra8::Codec codec; } kRows[] = {
         {"spectra8 Flash", spectra8::Codec::Flash},
-        {"zstd    ", spectra8::Codec::Zstd},   {"spectra8 Beam", spectra8::Codec::Beam},
+        {"zstd    ", spectra8::Codec::Zstd},   {"openzl  ", spectra8::Codec::OpenZl},
+        {"spectra8 Beam", spectra8::Codec::Beam},
         {"spectra8 Prism", spectra8::Codec::Prism}, {"spectra8 Mosaic", spectra8::Codec::Mosaic},
         {"spectra8 Oracle", spectra8::Codec::Oracle}, {"spectra8 Crystal", spectra8::Codec::Crystal},
         {"spectra8 Grating", spectra8::Codec::Grating},
@@ -2972,7 +3008,8 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
       // zstd and lzma reject a Spectra8 block size. Every other row honors
       // --block-log. Crystal pages always set one (4 KiB unless overridden).
       const bool accepts_block =
-          c.codec != spectra8::Codec::Zstd && c.codec != spectra8::Codec::Lzma;
+          c.codec != spectra8::Codec::Zstd && c.codec != spectra8::Codec::OpenZl &&
+          c.codec != spectra8::Codec::Lzma;
       if (accepts_block && (crystal_block_log != 0 ||
                             (train_pages && c.codec == spectra8::Codec::Crystal)))
         p.block_log = page_blog;
@@ -3011,7 +3048,7 @@ int run_dir_bench(const std::string& dir, bool no_filter, int auto_gain_pct,
     const bool page_row = train_pages && c.codec == spectra8::Codec::Crystal;
     const bool show_block =
         crystal_block_log != 0 && c.codec != spectra8::Codec::Zstd &&
-        c.codec != spectra8::Codec::Lzma;
+        c.codec != spectra8::Codec::OpenZl && c.codec != spectra8::Codec::Lzma;
     std::string label = c.label;
     if (!no_filter && !page_row) label += " +flt";
     if (page_row || show_block) label += page_tag;
@@ -3218,6 +3255,7 @@ int print_codec_explain() {
                      "4 repeat offsets, matched literal coder; optimal/cluster parser "
                      "tuned for machine code; 2x+ LZMA2 decode throughput"},
       {"zstd", "external; LZ77 + FSE/Huffman; reference"},
+      {"openzl", "external; typed graph compressor, generic serial frame; reference"},
       {"lzma", "external; LZ + range coder, optimal parse; reference"},
       {"bzip3", "external; BWT + LZP + order-2 context mixing; reference"},
       {"auto", "races the available flavours at the level; decode-speed-aware "

@@ -55,6 +55,8 @@ inline const char* bench_codec_name(spectra8::Codec c) noexcept {
       return "prism";
     case spectra8::Codec::Zstd:
       return "zstd";
+    case spectra8::Codec::OpenZl:
+      return "openzl";
     case spectra8::Codec::Bzip3:
       return "bzip3";
     case spectra8::Codec::Lzma:
@@ -78,8 +80,8 @@ inline const char* bench_codec_name(spectra8::Codec c) noexcept {
 }
 
 inline bool bench_codec_external(spectra8::Codec c) noexcept {
-  return c == spectra8::Codec::Zstd || c == spectra8::Codec::Bzip3 ||
-         c == spectra8::Codec::Lzma;
+  return c == spectra8::Codec::Zstd || c == spectra8::Codec::OpenZl ||
+         c == spectra8::Codec::Bzip3 || c == spectra8::Codec::Lzma;
 }
 
 // Run the benchmark for `budget_s` seconds over datasets of `bytes` bytes each

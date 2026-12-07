@@ -17,7 +17,7 @@ A key feature is the automatic selection of filters and compression algorithms. 
 
 The novel compressor is **Crystal**. It fits a static lattice to a column of integers or floats, and the decoder looks that model up in a table.
 
-Version 2.0.0 includes a C++20 library, a C API, and a command-line tool. The command-line tool compresses and decompresses files and can benchmark entire directories of pages. The tool can also compress Wikipedia-scale text, shared libraries, executables, and integer columns with a sharply peaked distribution and a sparse tail. Append-only logs are covered in [Using spectra8 frames in log files](#using-spectra8-frames-in-log-files). Optional builds can produce native zstd, xz, and bzip3 frames, keeping those codecs available when the additional compression of a slower model is not worthwhile.
+Version 2.0.0 includes a C++20 library, a C API, and a command-line tool. The command-line tool compresses and decompresses files and can benchmark entire directories of pages. The tool can also compress Wikipedia-scale text, shared libraries, executables, and integer columns with a sharply peaked distribution and a sparse tail. Append-only logs are covered in [Using spectra8 frames in log files](#using-spectra8-frames-in-log-files). Optional builds can produce native zstd, OpenZL, xz, and bzip3 frames, keeping those codecs available when the additional compression of a slower model is not worthwhile. OpenZL is a comparison backend and is not raced by Auto.
 
 <p align="center">
   <img src="docs/img/fig-pipeline.png" alt="A page passes an optional byte filter, then exactly one of Flash, Beam, Crystal, Prism, Laser, Grating, Mosaic or Oracle, and is written as a Spectra8 frame." width="720">
@@ -48,7 +48,7 @@ The decompression speeds shown are target ranges for a single CPU core. Measured
 
 The library also provides:
 
-- **A common frame format.** Magic `LHC4`, independent blocks, an optional seek table and optional checksums. The decompressor recognizes Spectra8, L4EF, zstd, bzip3 and xz by magic.
+- **A common frame format.** Magic `LHC4`, independent blocks, an optional seek table and optional checksums. The decompressor recognizes Spectra8, L4EF, zstd, OpenZL, bzip3 and xz by magic.
 - **A filter stage that never increases block size.** Shuffle, delta, XOR, frame-of-reference, dictionary remap, digit and word normalisation, Base64 undoing, and x86-64 / AArch64 branch normalisation. The encoder retains whichever is smaller: the filtered or unfiltered encoding.
 - **Auto.** A decode-speed budget (`--auto-gain`). The preset `root` races only zstd, Beam and Crystal, the set intended for RNTuple pages.
 - **Deterministic output.** Blocks never share matches, so the thread count does not change the bytes.
@@ -77,6 +77,7 @@ The compression and decompression commands report input size, output size, and c
 | C++20 compiler | GCC 13 or newer, or a current Apple Clang |
 | POSIX threads | |
 | libzstd, liblzma | Optional. Auto-detected. On macOS, `brew install zstd xz` |
+| libopenzl | Optional. Auto-detected. Comparison codec; Auto does not race it |
 | libbzip3 | Optional. A default build links a system shared library when one is present and stays Apache-2.0. Bundling the LGPL source is opt-in |
 
 Tested platforms include Linux on x86-64 and AArch64, and macOS on Apple silicon (deployment target 13.0). Performance-critical loops are implemented in portable C++. On x86-64 the Crystal decode loop uses AVX2 and BMI2 when supported by the CPU. On Arm64, the corresponding loops are vectorized using NEON. An explicit sse2neon path is available with `-DSPECTRA8_USE_SSE2NEON=ON`.
@@ -103,6 +104,7 @@ Useful CMake configuration options:
 | `SPECTRA8_BUILD_CLI` | `ON` | Build the `spectra8` tool |
 | `SPECTRA8_BUILD_TESTS` | `ON` | Build the test suites |
 | `SPECTRA8_ZSTD` | `AUTO` | `AUTO`, `ON` or `OFF` |
+| `SPECTRA8_OPENZL` | `AUTO` | `AUTO`, `ON` or `OFF`. Comparison codec; Auto does not race it |
 | `SPECTRA8_LZMA` | `AUTO` | `AUTO`, `ON` or `OFF` |
 | `SPECTRA8_BZIP3` | `AUTO` | `AUTO`, `ON`, `OFF`, `SYSTEM`, or `BUNDLED` (LGPL, opt-in) |
 | `SPECTRA8_METAL` | `ON` on Apple | GPU match finder. The MSL kernel is compiled at runtime |
@@ -164,10 +166,11 @@ spectra8 -z --ultra input.bin out.lhc4    # Beam level 11, optimal parse
 spectra8 -z -c input.bin > out.lhc4       # stdout
 spectra8 -d out.lhc4 restored.bin
 spectra8 -z --codec zstd -3 in.bin out.zst    # native frame, if linked
+spectra8 -z --codec openzl -3 in.bin out.zl   # native OpenZL, if linked
 spectra8 -z --codec lzma -6 in.bin out.xz
 ```
 
-Standard zstd and xz tools can read the corresponding output frames. bzip3 frames are libbz3's container. The `bzip3` command-line tool does not read them. This library and libbz3 do.
+Standard zstd and xz tools can read the corresponding output frames. An OpenZL frame is the library's generic serial compressor and is readable by the OpenZL library. bzip3 frames are libbz3's container. The `bzip3` command-line tool does not read them. This library and libbz3 do. `--filter` is accepted with `--codec zstd`, `openzl`, `lzma` and `bzip3`.
 
 ### C++
 
@@ -388,7 +391,7 @@ Environment variables used for benchmarking and selected configuration settings:
 
 A block-type byte identifies the codec: stored, memset, Beam, Prism, Mosaic, Oracle, Crystal, Flash, Laser or Grating. The high bit marks the last block. Matches and contexts never cross a block boundary, so compression and decompression scale across blocks and the ratio does not depend on `-T`.
 
-External codecs retain their native frame formats. When `--filter` wraps one of them, the wrapper is an `L4EF` frame and the inner payload stays zstd, xz or bzip3. `decompress()` sniffs the magic and dispatches. `codec_available()` reports what the build linked.
+External codecs retain their native frame formats. When `--filter` wraps one of them, the wrapper is an `L4EF` frame and the inner payload stays zstd, OpenZL, xz or bzip3. `decompress()` sniffs the magic and dispatches. `codec_available()` reports what the build linked.
 
 Levels 0–11 provide a common control, although their meaning varies by codec. Through level 9 the Crystal, Flash and Beam decoders do not change with the level. The level controls the encoder's search effort and, in many cases, the default block size. Learned profiles are selected by a profile id, not by this scale.
 
@@ -459,7 +462,7 @@ Please report security vulnerabilities privately by emailing the maintainer rath
 
 ### Limitations
 
-- Oracle and Grating are not in the Auto race. Ask for them with `--codec`.
+- Oracle, Grating and OpenZL are not in the Auto race. Ask for them with `--codec`.
 - The HIP match finder mirrors the Metal one and has not been run on NVIDIA or AMD hardware in this tree. Check it on your GPU before relying on it.
 - `SPECTRA8_CRYSTAL_LSTM` is an experiment. Streams depend on identical floating-point behaviour and are not a shipping format.
 - bzip3 output is libbz3's `bz3_compress` container, which differs from the `bzip3` CLI file format.
@@ -470,9 +473,9 @@ Please report security vulnerabilities privately by emailing the maintainer rath
 
 **A text file compresses slowly.** With no `--codec`, text selects Prism at level 11 and 128 MiB blocks. This is the archival text compression mode. `--codec beam` or `--codec flash` is the fast general path. `--codec prism -1` is the fast block-sorting path.
 
-**`decompression failed` or "no recoverable content size".** The input is not an LHC4, L4EF, zstd, bzip3 or xz frame, or the frame omitted its content size. If necessary, supply the original size through the library API and provide a destination buffer of the appropriate size.
+**`decompression failed` or "no recoverable content size".** The input is not an LHC4, L4EF, zstd, OpenZL, bzip3 or xz frame, or the frame omitted its content size. If necessary, supply the original size through the library API and provide a destination buffer of the appropriate size.
 
-**An optional benchmark row prints `n/a`.** The corresponding backend was not linked into the build. Install the development package and reconfigure, or set `-DSPECTRA8_ZSTD=ON` (and the lzma / bzip3 equivalents) to make a missing dependency a configure error.
+**An optional benchmark row prints `n/a`.** The corresponding backend was not linked into the build. Install the development package and reconfigure, or set `-DSPECTRA8_ZSTD=ON` (and the OpenZL / lzma / bzip3 equivalents) to make a missing dependency a configure error.
 
 **The output file already exists.** Pass `-f`.
 

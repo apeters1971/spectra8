@@ -28,6 +28,7 @@
 #include "ext/bzip3.hpp"
 #include "ext/filter_frame.hpp"
 #include "ext/lzma.hpp"
+#include "ext/openzl.hpp"
 #include "util/transform.hpp"
 
 // The public FilterId mirrors the on-wire detail::Filter ids one to one.
@@ -86,6 +87,8 @@ bool codec_available(Codec c) noexcept {
       return true;
     case Codec::Zstd:
       return detail::zstd_available();
+    case Codec::OpenZl:
+      return detail::openzl_available();
     case Codec::Bzip3:
       return detail::bzip3_available();
     case Codec::Lzma:
@@ -128,6 +131,10 @@ std::size_t compress_bound(std::size_t src_size) noexcept {
     const std::size_t zb = detail::zstd_compress_bound(src_size);
     if (zb > bound) bound = zb;
   }
+  if (detail::openzl_available()) {
+    const std::size_t ob = detail::openzl_compress_bound(src_size);
+    if (ob > bound) bound = ob;
+  }
   if (detail::bzip3_available()) {
     const std::size_t bb = detail::bzip3_compress_bound(src_size);
     if (bb > bound) bound = bb;
@@ -154,6 +161,9 @@ std::size_t compress_bound(std::size_t src_size, Codec codec) noexcept {
     case Codec::Zstd:
       return std::max(detail::zstd_compress_bound(src_size),
                       detail::l4ef_compress_bound(src_size, Codec::Zstd));
+    case Codec::OpenZl:
+      return std::max(detail::openzl_compress_bound(src_size),
+                      detail::l4ef_compress_bound(src_size, Codec::OpenZl));
     case Codec::Bzip3:
       return std::max(detail::bzip3_compress_bound(src_size),
                       detail::l4ef_compress_bound(src_size, Codec::Bzip3));
@@ -343,7 +353,8 @@ Result<std::size_t> auto_trial_compress(std::span<const std::byte> src,
   p.block_checksums = false;
   p.content_checksum = false;
   p.gpu = false;
-  if (codec == Codec::Zstd || codec == Codec::Lzma) p.block_log = 0;
+  if (codec == Codec::Zstd || codec == Codec::OpenZl || codec == Codec::Lzma)
+    p.block_log = 0;
 
   if (base.auto_max_level) {
     switch (codec) {
@@ -357,6 +368,9 @@ Result<std::size_t> auto_trial_compress(std::span<const std::byte> src,
         break;
       case Codec::Zstd:
         p.level = detail::zstd_max_level();
+        break;
+      case Codec::OpenZl:
+        p.level = detail::openzl_max_level();
         break;
       case Codec::Lzma:
         p.level = 9;
@@ -381,6 +395,9 @@ Result<std::size_t> auto_trial_compress(std::span<const std::byte> src,
     case Codec::Zstd:
       if (p.filters) return detail::compress_filtered_frame(src, dst, Codec::Zstd, p);
       return detail::zstd_compress(src, dst, p.level);
+    case Codec::OpenZl:
+      if (p.filters) return detail::compress_filtered_frame(src, dst, Codec::OpenZl, p);
+      return detail::openzl_compress(src, dst, p.level);
     case Codec::Bzip3:
       if (p.filters)
         return detail::compress_filtered_frame(src, dst, Codec::Bzip3, p);
@@ -399,8 +416,8 @@ bool auto_trial_roundtrips(std::span<const std::byte> src,
                            std::span<const std::byte> frame) noexcept {
   if (frame.empty()) return src.empty();
   if (!(looks_like_spectra8(frame) || detail::looks_like_l4ef(frame) ||
-        detail::looks_like_zstd(frame) || detail::looks_like_bzip3(frame) ||
-        detail::looks_like_xz(frame)))
+        detail::looks_like_zstd(frame) || detail::looks_like_openzl(frame) ||
+        detail::looks_like_bzip3(frame) || detail::looks_like_xz(frame)))
     return false;
   std::vector<std::byte> out(src.size());
   auto d = decompress(frame, out);
@@ -574,6 +591,20 @@ Result<std::size_t> compress(std::span<const std::byte> src,
         if (result.ok()) set_plain_observe();
       }
       break;
+    case Codec::OpenZl:
+      if (has_spectra8_only_options(params) || params.block_log != 0)
+        return {Status::InvalidArgument, 0};
+      if (params.openzl_model_id != 0) {
+        if (params.filters) return {Status::InvalidArgument, 0};
+        result = detail::openzl_compress_model(src, dst, params.openzl_model_id);
+        if (result.ok()) set_plain_observe();
+      } else if (params.filters)
+        result = detail::compress_filtered_frame(src, dst, Codec::OpenZl, params);
+      else {
+        result = detail::openzl_compress(src, dst, params.level);
+        if (result.ok()) set_plain_observe();
+      }
+      break;
     case Codec::Bzip3:
       if (params.seek_table || params.block_checksums || params.content_checksum ||
           params.gpu || params.threads != 1)
@@ -646,6 +677,10 @@ Result<std::size_t> decompress(std::span<const std::byte> src,
     if (!detail::zstd_available()) return {Status::UnsupportedVersion, 0};
     return detail::zstd_decompress(src, dst);
   }
+  if (detail::looks_like_openzl(src)) {
+    if (!detail::openzl_available()) return {Status::UnsupportedVersion, 0};
+    return detail::openzl_decompress(src, dst);
+  }
   if (detail::looks_like_bzip3(src)) {
     if (!detail::bzip3_available()) return {Status::UnsupportedVersion, 0};
     return detail::bzip3_decompress(src, dst);
@@ -702,6 +737,7 @@ std::optional<std::uint64_t> get_frame_content_size(
     return cs;
   }
   if (detail::looks_like_zstd(src)) return detail::zstd_content_size(src);
+  if (detail::looks_like_openzl(src)) return detail::openzl_content_size(src);
   if (detail::looks_like_bzip3(src)) return detail::bzip3_content_size(src);
   if (detail::looks_like_xz(src)) return detail::lzma_content_size(src);
   return std::nullopt;
@@ -781,6 +817,7 @@ static spectra8::CompressParams options_from_c(
     p.profile_id = options->profile_id ? options->profile_id : static_cast<unsigned>(options->profile);
   }
   if (options->crystal_gpu) p.crystal_gpu = true;
+  if (options->openzl_model_id) p.openzl_model_id = options->openzl_model_id;
   return p;
 }
 
@@ -884,6 +921,54 @@ int spectra8_export_profile_model(unsigned profile_id, void* out_model, size_t* 
   return 1;
 }
 
+int spectra8_openzl_train_model(const void* sample, size_t sample_size, int width,
+                                 void* out_model, size_t* out_model_size) {
+  if (!sample || sample_size == 0 || !out_model_size) return 0;
+  auto model = spectra8::openzl_train_model(
+      std::span<const std::byte>(static_cast<const std::byte*>(sample), sample_size), width);
+  if (model.empty()) return 0;
+  if (!out_model) {
+    *out_model_size = model.size();
+    return 1;
+  }
+  if (*out_model_size < model.size()) return 0;
+  std::memcpy(out_model, model.data(), model.size());
+  *out_model_size = model.size();
+  return 1;
+}
+
+int spectra8_openzl_register_model(unsigned id, const void* model_bytes, size_t model_size) {
+  if (!model_bytes || model_size == 0) return 0;
+  return spectra8::openzl_register_model(
+      id, std::span<const std::byte>(static_cast<const std::byte*>(model_bytes), model_size))
+             ? 1
+             : 0;
+}
+
+int spectra8_openzl_export_model(unsigned id, void* out_model, size_t* out_model_size) {
+  if (!out_model_size) return 0;
+  auto model = spectra8::openzl_export_model(id);
+  if (model.empty()) return 0;
+  if (!out_model) {
+    *out_model_size = model.size();
+    return 1;
+  }
+  if (*out_model_size < model.size()) return 0;
+  std::memcpy(out_model, model.data(), model.size());
+  *out_model_size = model.size();
+  return 1;
+}
+
+int spectra8_openzl_train_and_register(unsigned id, const void* sample, size_t sample_size,
+                                       int width) {
+  if (!sample || sample_size == 0) return 0;
+  return spectra8::openzl_train_and_register(
+             id, std::span<const std::byte>(static_cast<const std::byte*>(sample), sample_size),
+             width)
+             ? 1
+             : 0;
+}
+
 }  // extern "C"
 
 namespace spectra8 {
@@ -924,6 +1009,25 @@ std::vector<std::uint8_t> export_profile_model(std::uint32_t profile_id) {
     out.clear();
   }
   return out;
+}
+
+std::vector<std::uint8_t> openzl_train_model(std::span<const std::byte> sample, int width) {
+  return detail::openzl_train_model(sample, width);
+}
+
+bool openzl_register_model(std::uint32_t id, std::span<const std::byte> model_bytes) noexcept {
+  return detail::openzl_register_model(id, model_bytes);
+}
+
+std::vector<std::uint8_t> openzl_export_model(std::uint32_t id) {
+  return detail::openzl_export_model(id);
+}
+
+bool openzl_train_and_register(std::uint32_t id, std::span<const std::byte> sample, int width) {
+  const auto model = openzl_train_model(sample, width);
+  if (model.empty()) return false;
+  return openzl_register_model(
+      id, std::span<const std::byte>(reinterpret_cast<const std::byte*>(model.data()), model.size()));
 }
 
 Result<CrystalDecodePlan> prepare_crystal_decode(std::span<const std::byte> crystal_block,

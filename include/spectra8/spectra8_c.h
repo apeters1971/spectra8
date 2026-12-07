@@ -52,7 +52,8 @@ typedef enum spectra8_codec {
   SPECTRA8_CODEC_CRYSTAL = 8,
   SPECTRA8_CODEC_FLASH = 9,
   SPECTRA8_CODEC_LASER = 10,
-  SPECTRA8_CODEC_GRATING = 11
+  SPECTRA8_CODEC_GRATING = 11,
+  SPECTRA8_CODEC_OPENZL = 12 /* native OpenZL frame; comparison only */
 } spectra8_codec;
 
 typedef enum spectra8_profile {
@@ -110,6 +111,9 @@ typedef struct spectra8_compress_options {
   /* 0/1; Crystal static lattice only (no BWT text mode; levels 10-11 encode
    * as level 9). Appended so a zero-initialized options struct stays off. */
   int crystal_gpu;
+  /* OpenZL only. 0 (zero-init) = generic serial graph. Non-zero selects the
+   * compressor registered with spectra8_openzl_register_model. */
+  unsigned openzl_model_id;
 } spectra8_compress_options;
 
 #define SPECTRA8_CODEC_BIT(c) (1u << (unsigned)(c))
@@ -161,7 +165,7 @@ spectra8_status spectra8_compress(const void* src, size_t src_size,
                                     void* dst, size_t dst_capacity,
                                     int level, size_t* written);
 
-/* Compress with an explicit codec (Beam/Prism/Mosaic/Oracle/Crystal/Zstd/Bzip3/Lzma/Auto). */
+/* Compress with an explicit codec (Beam/Prism/Mosaic/Oracle/Crystal/Zstd/OpenZl/Bzip3/Lzma/Auto). */
 spectra8_status spectra8_compress_ex(const void* src, size_t src_size,
                                        void* dst, size_t dst_capacity,
                                        spectra8_codec codec, int level,
@@ -174,9 +178,9 @@ spectra8_status spectra8_compress_with_options(
     const void* src, size_t src_size, void* dst, size_t dst_capacity,
     const spectra8_compress_options* options, size_t* written);
 
-/* Decompress a complete frame (Spectra8 / L4EF / zstd / bzip3 / xz, sniffed by
- * magic). On success returns SPECTRA8_OK and stores the written size in
- * `*written`. */
+/* Decompress a complete frame (Spectra8 / L4EF / zstd / OpenZL / bzip3 / xz,
+ * sniffed by magic). On success returns SPECTRA8_OK and stores the written
+ * size in `*written`. */
 spectra8_status spectra8_decompress(const void* src, size_t src_size,
                                       void* dst, size_t dst_capacity,
                                       size_t* written);
@@ -216,6 +220,24 @@ int spectra8_register_profile_model(unsigned profile_id, const void* model_bytes
  * If out_model is NULL, writes required size to *out_model_size and returns 1.
  * Returns 1 on success, 0 on failure. */
 int spectra8_export_profile_model(unsigned profile_id, void* out_model, size_t* out_model_size);
+
+/* Train an OpenZL compressor on one numeric column of `width` bytes
+ * (1, 2, 4, or 8). Same size-query convention as spectra8_train_profile_model.
+ * Returns 1 on success, 0 when the trainer is unavailable or the sample is
+ * rejected. Needs the `zli` binary (SPECTRA8_ZLI or PATH). */
+int spectra8_openzl_train_model(const void* sample, size_t sample_size, int width,
+                                 void* out_model, size_t* out_model_size);
+
+/* Register a serialized OpenZL compressor under a non-zero id. Returns 1 on
+ * success, 0 on failure. */
+int spectra8_openzl_register_model(unsigned id, const void* model_bytes, size_t model_size);
+
+/* Export a registered OpenZL compressor. Same size-query convention. */
+int spectra8_openzl_export_model(unsigned id, void* out_model, size_t* out_model_size);
+
+/* Train and register in one call. Returns 1 on success, 0 on failure. */
+int spectra8_openzl_train_and_register(unsigned id, const void* sample,
+                                       size_t sample_size, int width);
 
 /* CPU decompress + H2D page pump (see spectra8/page_service.hpp). */
 typedef enum spectra8_gpu_backend {

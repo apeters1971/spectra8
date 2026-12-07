@@ -219,6 +219,7 @@ void usage(FILE* f) {
       "                            grating   order-0 integer rANS (no levels;\n"
       "                                      4/8-way decode)\n"
       "                            zstd      native frame (needs dep linked)\n"
+      "                            openzl    native frame (needs dep linked)\n"
       "                            bzip3     native frame (needs dep linked)\n"
       "                            lzma      native frame (needs dep linked)\n"
       "                            auto      race zstd/beam/mosaic/prism/laser/\n"
@@ -261,7 +262,7 @@ void usage(FILE* f) {
       "\n"
       "  General:\n"
       "    --codec NAME            beam|prism|mosaic|oracle|crystal|grating|\n"
-      "                            zstd|bzip3|lzma|auto; also --beam,\n"
+      "                            zstd|openzl|bzip3|lzma|auto; also --beam,\n"
       "                            --prism, --mosaic, --oracle, --crystal, --grating\n"
       "    --gpu                   Metal GPU comparison (Beam)\n"
       "    --compare               level-matched zstd matrix\n"
@@ -274,12 +275,12 @@ void usage(FILE* f) {
       "\n"
       "  Verdict:\n"
       "    --verdict               compact Beam L1/L5/L9/ultra vs zstd /\n"
-      "                            Prism\n"
+      "                            openzl / Prism\n"
       "    --brute                 with --verdict: also compress every filter\n"
       "                            and print brute-force / entropy-detected\n"
       "    --full                  every level of every codec\n"
       "                            (Beam/Prism/Mosaic/Oracle/Crystal L1-L11,\n"
-      "                             zstd L1-Lmax, lzma P0-P9+P9e)\n"
+      "                             zstd L1-Lmax, openzl L1-Lmax, lzma P0-P9+P9e)\n"
       "    --dir DIR               verdict table over files in DIR\n"
       "    --auto-gain N           with --dir: Auto decode-speed trade-off\n"
       "    --auto-codecs LIST      with --dir: add an Auto row restricted to\n"
@@ -296,8 +297,8 @@ void usage(FILE* f) {
       "                            filters detected / kept, wire format and\n"
       "                            Auto codec mix (Auto rows always show the mix)\n"
       "    --block-log=N           with --dir: Spectra8 block size, log2 bytes\n"
-      "                            (12-28, 4 KiB .. 256 MiB). zstd and lzma rows\n"
-      "                            keep their own framing\n"
+      "                            (12-28, 4 KiB .. 256 MiB). zstd, openzl and lzma\n"
+      "                            rows keep their own framing\n"
       "    --crystal-pages         with --dir: train a Crystal profile on each\n"
       "                            file (stride scanned from the bytes) and\n"
       "                            compress Crystal in 4 KiB blocks, or in\n"
@@ -392,6 +393,10 @@ bool parse_codec_name(const char* name, spectra8::Codec& out) {
     out = spectra8::Codec::Zstd;
     return true;
   }
+  if (std::strcmp(name, "openzl") == 0) {
+    out = spectra8::Codec::OpenZl;
+    return true;
+  }
   if (std::strcmp(name, "bzip3") == 0) {
     out = spectra8::Codec::Bzip3;
     return true;
@@ -420,7 +425,7 @@ bool parse_codec_mask(const char* list, spectra8::CodecMask& out) {
     if (!tok.empty()) {
       spectra8::Codec c;
       if (!parse_codec_name(tok.c_str(), c) || c == spectra8::Codec::Auto ||
-          c == spectra8::Codec::Oracle) {
+          c == spectra8::Codec::Oracle || c == spectra8::Codec::OpenZl) {
         std::fprintf(stderr, "spectra8: --auto-codecs: unknown or non-raceable codec '%s'\n",
                      tok.c_str());
         return false;
@@ -854,7 +859,7 @@ int main(int argc, char** argv) {
         if (!parse_codec_name(argv[++i], codec)) {
           std::fprintf(stderr,
                        "spectra8 bench: unknown codec '%s' (expected "
-                       "beam|prism|mosaic|oracle|crystal|flash|laser|grating|zstd|bzip3|lzma|auto)\n",
+                       "beam|prism|mosaic|oracle|crystal|flash|laser|grating|zstd|openzl|bzip3|lzma|auto)\n",
                        argv[i]);
           return 1;
         }
@@ -862,7 +867,7 @@ int main(int argc, char** argv) {
         if (!parse_codec_name(argv[i] + 8, codec)) {
           std::fprintf(stderr,
                        "spectra8 bench: unknown codec '%s' (expected "
-                       "beam|prism|mosaic|oracle|crystal|flash|laser|grating|zstd|bzip3|lzma|auto)\n",
+                       "beam|prism|mosaic|oracle|crystal|flash|laser|grating|zstd|openzl|bzip3|lzma|auto)\n",
                        argv[i] + 8);
           return 1;
         }
@@ -1071,6 +1076,7 @@ int main(int argc, char** argv) {
   }
 
   const bool external = a.codec == spectra8::Codec::Zstd ||
+                        a.codec == spectra8::Codec::OpenZl ||
                         a.codec == spectra8::Codec::Bzip3 ||
                         a.codec == spectra8::Codec::Lzma;
   if (a.compress) {
@@ -1094,11 +1100,12 @@ int main(int argc, char** argv) {
         (a.gpu || a.seek_table || a.block_crc || a.content_crc ||
          a.threads != 1 ||
          ((a.codec == spectra8::Codec::Zstd ||
+           a.codec == spectra8::Codec::OpenZl ||
            a.codec == spectra8::Codec::Lzma) &&
           a.block_log != 0))) {
       std::fprintf(stderr,
                    "spectra8: --gpu/--seek-table/--block-crc/"
-                   "--content-crc/--threads are Spectra8-only; for zstd/lzma, "
+                   "--content-crc/--threads are Spectra8-only; for zstd/openzl/lzma, "
                    "--block-log is also rejected (bzip3 uses it as block size)\n");
       return 1;
     }
@@ -1113,6 +1120,8 @@ int main(int argc, char** argv) {
         a.output = a.input + ".l4l";
       else if (a.codec == spectra8::Codec::Zstd)
         a.output = a.input + ".zst";
+      else if (a.codec == spectra8::Codec::OpenZl)
+        a.output = a.input + ".zl";
       else if (a.codec == spectra8::Codec::Bzip3)
         a.output = a.input + ".bz3";
       else if (a.codec == spectra8::Codec::Lzma)
@@ -1132,7 +1141,7 @@ int main(int argc, char** argv) {
         return false;
       };
       if (!strip(".l4l") && !strip(".lhc4") && !strip(".zst") &&
-          !strip(".bz3") && !strip(".xz") && !strip(".auto"))
+          !strip(".zl") && !strip(".bz3") && !strip(".xz") && !strip(".auto"))
         a.output = a.input + ".out";
     }
   }
