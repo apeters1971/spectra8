@@ -38,6 +38,7 @@ namespace spectra8::detail {
 namespace {
 
 constexpr u8 kCryVer = 1;
+constexpr u8 kCryVer2 = 2;  // prototype lattice body, see crystal_proto_flags
 constexpr u8 kCryStored = 0;
 constexpr u8 kCryCm = 1;      // bitwise CM
 constexpr u8 kCryCmFlag = 2;  // bitwise CM behind a per-byte "expected byte" flag
@@ -267,19 +268,31 @@ int ceil_log2(usize n) noexcept {
 
 }  // namespace
 
-// Record stride detection (MDL): pick the S in {1..16} minimising the
-// per-lane order-0 entropy H(byte | pos mod S) plus the cost of describing
-// S lane tables. i.i.d. records land on their element width; byte planes
-// and text land on 1.
-int detect_stride(const u8* s, usize n) {
+// Record stride detection (MDL): pick the S minimising the per-lane order-0
+// entropy H(byte | pos mod S) plus the cost of describing S lane tables.
+// i.i.d. records land on their element width; byte planes and text land
+// on 1.
+//
+// Candidates: 1..8, 12 and 16, or with `all` every S in 1..16. The Crystal
+// block encoder asks for all of them: from the short set a 10-byte record
+// gets stride 5 and a 14- or 28-byte one stride 7, so each lane holds the
+// bytes of two fields (10-byte hit records were 41% larger at level 5
+// than at stride 10, the 28-byte records of a star catalogue 13% larger
+// than at 14). The wider record costs the encoder its lane search: such
+// files encode at 0.5-0.9x the speed, the others as before. The other
+// callers (the literal and array models of the LZ codecs) keep the short
+// set they were tuned with.
+int detect_stride(const u8* s, usize n, bool all) {
   static constexpr int kCand[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
+  static constexpr int kCandAll[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
   const usize lim = min_of(n, usize{1} << 15);  // 32 KiB is plenty
   if (lim < 256) return 1;
   double best = 1e300;
   int best_s = 1;
   // Lane histograms: the ones of S fold exactly into those of S / 2 (lane
   // l of S / 2 is lanes l and l + S / 2 of S), so the chains 16-8-4-2-1
-  // and 12-6-3 take one counting pass each, and 5 and 7 one more.
+  // and 12-6-3 take one counting pass each, and 5 and 7 one more (they
+  // fold from 10 and 14 when those are counted).
   thread_local std::vector<u32> tabs;
   if (tabs.size() < 17 * 16 * 256) tabs.resize(17 * 16 * 256);  // [S][lane][byte], lane < S
   auto tab = [&](int S) { return tabs.data() + static_cast<usize>(S) * 16 * 256; };
@@ -308,9 +321,20 @@ int detect_stride(const u8* s, usize n) {
     if (fits(S)) {
       if (S == 12 || !fits(2 * S)) count(S); else fold(S);
     }
-  if (fits(5)) count(5);
-  if (fits(7)) count(7);
-  for (int S : kCand) {
+  for (int S : {5, 7}) {
+    const bool from_double = all && fits(2 * S);
+    if (from_double) count(2 * S);
+    if (fits(S)) {
+      if (from_double) fold(S); else count(S);
+    }
+  }
+  if (all)
+    for (int S : {9, 11, 13, 15})
+      if (fits(S)) count(S);
+  const int* cand = all ? kCandAll : kCand;
+  const int ncand = all ? 16 : 10;
+  for (int ci = 0; ci < ncand; ++ci) {
+    const int S = cand[ci];
     if (!fits(S)) break;
     double bits = 0;
     double model = 0;
@@ -335,6 +359,52 @@ int detect_stride(const u8* s, usize n) {
     }
   }
   return best_s;
+}
+
+// detect_stride's score over the strides 1..32 (prototype). Plain counting
+// per candidate, same sample and rule, so a stride up to 16 scores as it
+// does there.
+int detect_stride_proto(const u8* s, usize n) {
+  const usize lim = min_of(n, usize{1} << 15);
+  if (lim < 256) return 1;
+  double best = 1e300;
+  int best_s = 1;
+  std::vector<u32> c;
+  for (int S = 1; S <= 32; ++S) {
+    const usize us = static_cast<usize>(S);
+    if (us * 64 > lim) break;
+    c.assign(us * 256, 0);
+    for (usize i = 0; i < lim; i += us) {
+      const usize m = min_of(us, lim - i);
+      for (usize l = 0; l < m; ++l) ++c[l * 256 + s[i + l]];
+    }
+    double bits = 0, model = 0;
+    for (usize l = 0; l < us; ++l) {
+      const u32* h = c.data() + l * 256;
+      double tot = 0;
+      int distinct = 0;
+      for (int v = 0; v < 256; ++v) {
+        tot += h[v];
+        distinct += h[v] != 0;
+      }
+      if (tot <= 0) continue;
+      const double lt = std::log2(tot);
+      for (int v = 0; v < 256; ++v)
+        if (h[v]) bits += h[v] * (lt - std::log2(static_cast<double>(h[v])));
+      model += distinct * 0.5 * std::log2(static_cast<double>(lim) / S + 1);
+    }
+    const double score = bits + model;
+    if (score < best * 0.998) {
+      best = score;
+      best_s = S;
+    }
+  }
+  return best_s;
+}
+
+unsigned crystal_proto_flags() {
+  const char* e = std::getenv("SPECTRA8_CRYSTAL_PROTO");
+  return e ? static_cast<unsigned>(std::atoi(e)) & 3u : 0u;
 }
 
 namespace {
@@ -1185,6 +1255,78 @@ Status decode_streams(const Cfg& cfg, ByteReader& r, u8* dst, usize n, int strid
   return Status::Ok;
 }
 
+// The static kinds of one block (levels 1-9): the lattice payload, or the
+// BWT text payload when its estimate and then its real size are smaller.
+// `payload` holds the version byte; this appends the kind byte and the body
+// (which may be larger than the block: the caller decides about storing).
+void build_static_kinds(const u8* src, usize n, int level, int stride, std::vector<u8>& payload,
+                        bool gpu_compatible) {
+  payload.push_back(kCryStatic);
+  const usize hdr = payload.size();
+  build_crystal_static(src, n, level, stride, payload);
+  // GPU-compatible blocks stay on the lattice just built. The trial below
+  // can replace it with a BWT payload, which a lattice-only decoder cannot
+  // read.
+  if (gpu_compatible) return;
+  // Detection stage for the BWT text path: the transform plus an order-1
+  // cost estimate. Only a predicted gain of >= kBwtGain over the lattice
+  // size is worth the second static encode (and the ~2x slower decode of
+  // the inverse BWT); the final choice is by real size.
+  constexpr double kBwtGain = 0.03;
+  const double bar = (1.0 - kBwtGain) * static_cast<double>(payload.size() - hdr);
+  // The estimate is a full suffix sort: ~25% of the encode on pages where
+  // it does not win (most numeric columns). Two cheap gates first:
+  //  - a lattice payload under 1% of the input leaves nothing worth the
+  //    BWT's slower decode;
+  //  - for blocks >= 64 KiB, a 32 KiB mid-block window is encoded with
+  //    the lattice (level 1) and BWT-estimated, and the full sort runs
+  //    only when the window estimate is within 5% of the window lattice
+  //    size. Both sides carry their fixed table costs at the same scale,
+  //    which a linear scale-up of the estimate alone would not. It is a
+  //    ratio test, not a type test: BWT also wins on repetitive numeric
+  //    records (floats of small integers) and sparse flag columns.
+  const usize lat = payload.size() - hdr;
+  bool consider_bwt = lat * 100 >= n;
+  constexpr usize kWinMin = 64 * 1024, kWin = 32 * 1024;
+  if (consider_bwt && n >= kWinMin) {
+    const usize off = ((n - kWin) / 2) / static_cast<usize>(stride) * static_cast<usize>(stride);
+    thread_local std::vector<u8> win_lat;
+    win_lat.clear();
+    build_crystal_static(src + off, kWin, 1, stride, win_lat);
+    const usize est_w = crystal_bwt_estimate(src + off, kWin);
+    consider_bwt = static_cast<double>(est_w) < 1.05 * static_cast<double>(win_lat.size());
+  }
+  const usize est = consider_bwt ? crystal_bwt_estimate(src, n) : ~usize{0};
+  if (static_cast<double>(est) < bar) {
+    thread_local std::vector<u8> alt;
+    alt.clear();
+    build_crystal_bwt(src, n, level, alt);
+    if (static_cast<double>(alt.size()) < bar) {
+      payload.resize(hdr);
+      payload[hdr - 1] = kCryBwt;
+      payload.insert(payload.end(), alt.begin(), alt.end());
+    }
+  }
+  // Prototype: the version 2 lattice body, kept when it is smaller than
+  // what the block has so far. With no version 2 construct to offer (the
+  // wide detection stays within 16) there is nothing to build.
+  const unsigned proto = crystal_proto_flags();
+  if (proto && hdr >= 2) {
+    const int wide = (proto & kCrystalProtoStride) ? detect_stride_proto(src, n) : stride;
+    if (wide > 16 || (proto & kCrystalProtoFeat)) {
+      thread_local std::vector<u8> v2;
+      v2.clear();
+      build_crystal_static(src, n, level, wide, v2, proto);
+      if (v2.size() < payload.size() - hdr) {
+        payload.resize(hdr);
+        payload[hdr - 2] = kCryVer2;
+        payload[hdr - 1] = kCryStatic;
+        payload.insert(payload.end(), v2.begin(), v2.end());
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // Payload: u8 ver, u8 kind. kind 0: raw bytes follow. kind 1: u8 tier,
@@ -1220,63 +1362,10 @@ void build_crystal_block(const u8* src, usize n, int level,
     stats_observe_crystal_profile_block(true);
     payload.resize(hdr - 1);
   }
-  const int stride = detect_stride(src, n);
+  const int stride = detect_stride(src, n, true);
   if (level <= 9) {
-    payload.push_back(kCryStatic);
-    const usize hdr = payload.size();
-    build_crystal_static(src, n, level, stride, payload);
-    // GPU-compatible blocks stay on the lattice just built. The trial below
-    // can replace it with a BWT payload, which a lattice-only decoder cannot
-    // read.
-    if (gpu_compatible) {
-      if (payload.size() - hdr >= n) {
-        payload.clear();
-        payload.push_back(kCryVer);
-        payload.push_back(kCryStored);
-        payload.insert(payload.end(), src, src + n);
-      }
-      return;
-    }
-    // Detection stage for the BWT text path: the transform plus an order-1
-    // cost estimate. Only a predicted gain of >= kBwtGain over the lattice
-    // size is worth the second static encode (and the ~2x slower decode of
-    // the inverse BWT); the final choice is by real size.
-    constexpr double kBwtGain = 0.03;
-    const double bar = (1.0 - kBwtGain) * static_cast<double>(payload.size() - hdr);
-    // The estimate is a full suffix sort: ~25% of the encode on pages where
-    // it does not win (most numeric columns). Two cheap gates first:
-    //  - a lattice payload under 1% of the input leaves nothing worth the
-    //    BWT's slower decode;
-    //  - for blocks >= 64 KiB, a 32 KiB mid-block window is encoded with
-    //    the lattice (level 1) and BWT-estimated, and the full sort runs
-    //    only when the window estimate is within 5% of the window lattice
-    //    size. Both sides carry their fixed table costs at the same scale,
-    //    which a linear scale-up of the estimate alone would not. It is a
-    //    ratio test, not a type test: BWT also wins on repetitive numeric
-    //    records (floats of small integers) and sparse flag columns.
-    const usize lat = payload.size() - hdr;
-    bool consider_bwt = lat * 100 >= n;
-    constexpr usize kWinMin = 64 * 1024, kWin = 32 * 1024;
-    if (consider_bwt && n >= kWinMin) {
-      const usize off = ((n - kWin) / 2) / static_cast<usize>(stride) * static_cast<usize>(stride);
-      thread_local std::vector<u8> win_lat;
-      win_lat.clear();
-      build_crystal_static(src + off, kWin, 1, stride, win_lat);
-      const usize est_w = crystal_bwt_estimate(src + off, kWin);
-      consider_bwt = static_cast<double>(est_w) < 1.05 * static_cast<double>(win_lat.size());
-    }
-    const usize est = consider_bwt ? crystal_bwt_estimate(src, n) : ~usize{0};
-    if (static_cast<double>(est) < bar) {
-      thread_local std::vector<u8> alt;
-      alt.clear();
-      build_crystal_bwt(src, n, level, alt);
-      if (static_cast<double>(alt.size()) < bar) {
-        payload.resize(hdr);
-        payload[hdr - 1] = kCryBwt;
-        payload.insert(payload.end(), alt.begin(), alt.end());
-      }
-    }
-    if (payload.size() - hdr >= n) {
+    build_static_kinds(src, n, level, stride, payload, gpu_compatible);
+    if (payload.size() - 2 >= n) {
       payload.clear();
       payload.push_back(kCryVer);
       payload.push_back(kCryStored);
@@ -1342,6 +1431,10 @@ void build_crystal_block(const u8* src, usize n, int level,
 Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool use_gpu,
                            CrystalDecodePlan* plan) {
   if (!data || len < 2) return Status::CorruptInput;
+  if (data[0] == kCryVer2 && data[1] == kCryStatic && crystal_proto_flags()) {
+    if (plan) return Status::InvalidArgument;
+    return n ? decode_crystal_static_v2(data + 2, len - 2, dst, n) : Status::Ok;
+  }
   if (data[0] != kCryVer) return Status::CorruptInput;
   if (data[1] == kCryStored) {
     if (len - 2 != n) return Status::CorruptInput;

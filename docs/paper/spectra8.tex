@@ -1,0 +1,2228 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{array}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{beam}{RGB}{31,78,121}
+\definecolor{crystal}{RGB}{112,48,160}
+\definecolor{prism}{RGB}{0,128,128}
+\definecolor{flash}{RGB}{214,120,20}
+\definecolor{laser}{RGB}{180,40,40}
+\definecolor{grating}{RGB}{90,170,220}
+\definecolor{mosaic}{RGB}{46,125,50}
+\definecolor{oracle}{RGB}{90,90,90}
+\definecolor{ref}{RGB}{80,80,80}
+
+\newcommand{\spectra}{\texttt{spectra8}}
+\newcommand{\codec}[1]{\texttt{#1}}
+
+\title{\vspace{-1.2em}%
+  \spectra: A Page Compression Framework\\
+  for Columnar Physics Data and Beyond}
+\author{Andreas J.\ Peters\\[0.3em]
+  \normalsize working in the CERN IT Storage \& Data Management Group\\[0.2em]
+  \normalsize\texttt{andreas.joachim.peters@cern.ch}}
+\date{October 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+\spectra{} is a C++20 compression library and command-line tool targeting
+efficient page compression of columnar physics data, as stored by ROOT
+RNTuple. Each page holds one column of integers, floats or offsets, from a
+few hundred bytes to a few hundred kibibytes, written once and read far
+more often. Eight codecs, named after optical concepts, share a common
+frame format, reversible byte-filter stage, and compression level scale
+from 0 to 11: the encoder is allowed to search. For Crystal's static
+lattice, the decoder is a table lookup. Crystal is a new compressor for
+numeric columns: a static lattice fitted to the record. The other codecs
+implement more standard algorithms.
+This note describes that design, including Crystal's learned profiles,
+which reuse one model across the pages of a column. It reports measurements
+on an Apple M5 (32\,GB of RAM), with library version 2.0.0, covering synthetic scientific
+columns, Wikipedia text, shared libraries and peaked integers. Inside ROOT, RNTuple keeps its file format and calls the
+library from the zip slot. On CMS and ATLAS Nano/Mini/xAOD files, Crystal at level~5
+writes 5--14\% smaller output than zstd or LZMA and unzips pages at
+0.6--1.6\,GB/s.
+\end{abstract}
+
+\section{Introduction}
+
+Data analysis workflows frequently access the same columns repeatedly,
+making efficient compression and fast decompression essential for overall
+I/O performance. ROOT RNTuple stores each column as a sequence of pages:
+independent buffers ranging from a few hundred bytes to several hundred
+kibibytes, small enough to fit into cache and be decompressed individually.
+\spectra{} (library version 2.0.0) is a C++20 compression library and
+command-line tool designed for efficient page-level compression of such
+data. Compression efficiency is particularly important for structured
+numerical data, while decompression throughput directly affects repeated
+read operations. In contrast, compression is typically performed only once,
+when the data is written, allowing more computational effort to be invested
+in encoding. The source code is available at
+\url{https://github.com/apeters1971/spectra8}.
+
+No single compression model performs optimally across all data types. To
+address this, \spectra{} provides eight codecs, named after optical
+concepts, within a unified container format, reversible byte-filter stage,
+and API. Crystal is the primary codec for numerical data and introduces a
+novel compression algorithm based on a static lattice fitted to sequences
+of integers or floating-point values. Flash and Beam are general-purpose
+byte-matching codecs~\cite{ziv1977} suited to data ingestion and binary
+pages. The framework also supports other data types commonly encountered in
+analysis workflows: Prism uses block sorting for text and log
+data~\cite{bwt1994}, Laser targets shared libraries and executables, and
+Grating specializes in integer columns characterized by a pronounced peak
+and a sparse tail. Mosaic and Oracle combine multiple codecs through
+competitive selection within individual tiles.
+
+All eight codecs share a common container format, identified by the four
+ASCII bytes \texttt{LHC4}. Optional builds additionally support native
+zstd~\cite{zstd}, xz~\cite{lzma}, and bzip3 frames, which serve as
+reference implementations in the performance comparisons presented below.
+The same optional link now also emits a native OpenZL
+frame~\cite{openzl} (Section~\ref{sec:openzl}). OpenZL is not raced by
+Auto, and the tables in Section~\ref{sec:bench} predate that link.
+
+\subsection{What is new}
+\label{sec:novelty}
+
+The contribution is not a new zip tool around an existing library. It is
+one frame, one filter stage and one API that hold eight codecs, some
+remodelled for a faster decoder, Crystal as a new lattice, and Grating as
+an evolution of the rANS coder used by the ALICE O$^2$
+framework~\cite{lettrich2021}.
+
+The filter stage is the first of those. Before any codec runs, a reversible
+byte transform may gather lanes, take deltas, pack residuals or rewrite
+branches. Detection is an entropy evaluation, not a guess: a 16\,KiB sample
+from the middle of the block is scored by the order-0 entropy of its first
+differences, which is sensitive to byte adjacency and can tell a shuffle of
+quiet high bytes from no transform. The candidate with the lowest cost is
+kept only when it beats the raw sample by a clear margin. The encoder still
+compresses both the filtered and the raw block and keeps the smaller, so a
+wrong score cannot grow the output. Branch normalisation is the exception:
+a rewritten displacement does not change that entropy, so it is chosen when
+the bytes decode as instructions. A matcher such as zstd or Beam then sees
+long runs instead of a typed column; Crystal, which already models the
+record, gains much less. Section~\ref{sec:frame} lists the transforms.
+
+The second is a change of format, not of algorithm, on the known
+compressors. Prism is BWT in the line of bzip2 and bzip3, but the block
+carries sixteen LF anchors so the inverse walks sixteen chains instead of
+one serial pointer. Laser is the LZMA state machine, but the range coder
+is five streams --- flags, lengths, the two literal nibbles, raw distance
+bits --- so the decoder is not one bit chain. In both cases the model is
+standard; the bitstream is written so several lanes can step together.
+Section~\ref{sec:gens} describes those layouts.
+
+The third is two models that are not remakes of LZ, BWT or LZMA. Crystal
+treats the page as a record lattice: the encoder chooses a stride, a
+residual and a few neighbour features, merges them into a handful of static
+tables, and the decoder does a table lookup on neighbours it has already
+written. Crystal introduces a new static record-lattice compression
+architecture that combines encode-time model selection, context-dependent
+residual coding, and interleaved rANS decoding. Grating is an evolution
+of the rANS coder used by the ALICE O$^2$ framework: order-0 static tables
+on a column of whole
+integers, a 12-bit spectrum with a raw escape for the rare tail, and four
+or eight interleaved states so decode stays on the fast lane.
+
+Flash, Mosaic and Oracle complete the family. Flash is the ingestion
+lane: LZ77 with no entropy stage, a one-byte token written so the next
+sequence is a single add away, and a decoder that only copies, at
+4--6\,GB/s. From level~5 it may add a small Huffman header; a block that
+does not shrink keeps the raw-token path. Mosaic cuts a mixed file into
+tiles and races a lattice ROLZ, a mini-BWT and Crystal's coder on each,
+keeping the smallest and preferring Crystal unless a rival is more than
+one percent smaller. Oracle is the learned-context demonstrator: it
+clusters order-1 rows, fits an affine predictor on each cluster, and
+races the residual through rANS, Beam, the mini-BWT and Crystal. Auto
+does not enter Oracle. Both tile codecs write ordinary Spectra8 payloads, so
+decode stays table-driven.
+
+The last point is that they sit together. A page names one codec. Auto
+races them under a decode-time budget. Learned profiles let Crystal reuse
+one model across the pages of a column. RNTuple keeps its envelopes and
+calls the library from the zip slot.
+
+The rest of the note follows the design, then the measurements, then that
+ROOT integration. Sections~\ref{sec:frame} to~\ref{sec:learned} describe
+the frame and the byte filters, the eight codecs, the level scale and the
+learned profiles. Section~\ref{sec:bench} measures the family on an Apple M5 (32\,GB of RAM).
+Section~\ref{sec:root} reports what the library saves on CMS
+and ATLAS RNTuples.
+
+\section{The frame and the filter stage}
+\label{sec:frame}
+
+A frame is a header, a sequence of independent blocks, and an optional
+trailer:
+
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt,
+              font=\small, minimum height=2.4em},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+  \node[box, fill=black!6] (m) {magic\\\texttt{LHC4}};
+  \node[box, fill=black!6, right=2mm of m] (h) {version, flags\\block size};
+  \node[box, fill=crystal!12, right=2mm of h] (b) {blocks\\(independent)};
+  \node[box, fill=black!6, right=2mm of b] (t) {optional\\checksum, seek};
+  \draw[arr] (m) -- (h);
+  \draw[arr] (h) -- (b);
+  \draw[arr] (b) -- (t);
+\end{tikzpicture}
+\end{center}
+
+The block-type byte names the codec: stored, memset, Beam, Prism, Mosaic,
+Oracle, Crystal, Flash, Laser or Grating. The high bit marks the last block.
+Matches and contexts never cross a block boundary, so the thread count does
+not change the bytes written, and a frame has the same ratio on one core
+and on all of them. A seek table and per-block checksums are optional. The
+whole-frame checksum is off unless requested, because verifying it is a
+second serial pass over the output.
+
+Block size is a $\log_2$ in $[14,28]$, from 16\,KiB to 256\,MiB. Left unset,
+it grows with the codec and the level (Table~\ref{tab:levels}). A page that
+already fits in one block is unaffected.
+
+Before the codec, a reversible byte filter may run. Detection is an entropy
+evaluation of a 16\,KiB sample from the middle of the block (or the whole
+block, on request): the order-0 entropy of the first differences, which
+falls when a transform lines up adjacent bytes. The cheapest candidate is
+kept only when it beats the raw sample by a margin, and the encoder still
+compresses both encodings and keeps the smaller, so the stage cannot grow
+a block. The transforms fall into a few families:
+
+\begin{itemize}
+  \item \textbf{Byte planes.} \texttt{shuffle16/32/64} gathers byte 0 of every
+        element, then byte 1, and so on, so the quiet high bytes of a column
+        become long runs.
+  \item \textbf{Deltas.} First- and second-order differences, zig-zag of a
+        signed difference, XOR of neighbouring IEEE-754 values, and lag-2
+        residuals for interleaved pairs, each optionally followed by a shuffle.
+  \item \textbf{Packing.} Frame-of-reference bit-packing
+        (\texttt{for16/32/64}), decimal integerisation of floats
+        (\texttt{alp32/64}), and bit-plane transpose.
+  \item \textbf{Dictionaries.} \texttt{dict16/32/64} replace each element by
+        a dense identifier into the block's set of distinct values. This is
+        the strong transform for a low-cardinality column.
+  \item \textbf{Text and containers.} A digit normaliser, a word and markup
+        tokeniser, and a Base64 decoder that restores embedded binary to
+        aligned bytes.
+  \item \textbf{Code.} x86-64 and AArch64 branch-target normalisers
+        (\texttt{bcj\_x86}, \texttt{bcj\_arm64}), chosen when the block is
+        recognised as an executable rather than by a local entropy score.
+\end{itemize}
+
+Mantissa rounding (\texttt{bitround32/64}) is available for measurements
+whose trailing bits are noise. It is lossy in those bits and is a separate
+choice from the lossless filters above. Table~\ref{tab:filters} lists every
+filter id the library can store on a block.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Byte filters. The id is the byte stored with a filtered block.
+  Widths 16, 32 and 64 are 2-, 4- and 8-byte little-endian elements.
+  \texttt{bitround32/64} do not round-trip the bits they clear, and detection
+  skips them unless the mask names them.}
+  \label{tab:filters}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}r l Y@{}}
+    \toprule
+    Id & Name & What it does \\
+    \midrule
+    0 & none & No transform. \\
+    1--3 & shuffle16/32/64 & Transpose byte lanes so quiet high bytes become runs. \\
+    4--6 & delta16/32/64 & Difference of consecutive elements. \\
+    7--9 & zigzag-delta16/32/64 & Signed difference, mapped through zig-zag. \\
+    10 & delta-shuffle32 & 4-byte delta, then a byte transpose. \\
+    11 & zigzag-delta-shuffle32 & Zig-zag delta, then a byte transpose. \\
+    12 & bitshuffle32 & Bit-plane transpose of 4-byte elements. \\
+    13, 14, 20 & dict32/64/16 & Replace each element by a dense id into the block's distinct values. \\
+    15 & delta-shuffle64 & 8-byte delta, then a byte transpose. \\
+    16--17 & zigzag-shuffle32/64 & Zig-zag the raw value, then transpose. No delta. \\
+    18 & bitshuffle64 & Bit-plane transpose of 8-byte elements. \\
+    19 & delta-bitshuffle32 & 4-byte delta, then a bit-plane transpose. \\
+    21--23 & for16/32/64 & Subtract the block minimum and bit-pack the residuals. \\
+    24--25 & alp32/64 & Map floats onto decimals, then frame-of-reference pack them. \\
+    26--27 & xor-shuffle32/64 & XOR with the previous element, then transpose. \\
+    28 & delta2-shuffle32 & Second difference of 4-byte elements, then transpose. \\
+    29 & zigzag-delta2-shuffle32 & Zig-zag of that second difference, then transpose. \\
+    30 & delta2-shuffle64 & Second difference of 8-byte elements, then transpose. \\
+    31 & bcj-x86 & Normalise x86-64 call and jump targets. \\
+    32 & digit-norm & Rewrite digit strings into a denser byte form. \\
+    33 & word-norm & Map frequent words, tags and entities onto one byte. \\
+    34 & base64 & Decode embedded Base64 back to aligned bytes. \\
+    35--36 & bitround32/64 & Clear trailing mantissa bits, then shuffle. Lossy. \\
+    37--38 & lag2-shuffle32/64 & Residual from two elements back, then transpose. \\
+    39 & xor-lag2-shuffle32 & XOR with the element two back, then transpose. \\
+    40 & bcj-arm64 & Normalise AArch64 \texttt{BL} and \texttt{ADRP} targets. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{The codecs}
+\label{sec:gens}
+
+The codecs share one principle: model the redundancy the data actually has,
+and leave a decoder that does not search. Where the algorithm is a known
+one --- LZ77, BWT, LZMA --- the bitstream is rewritten so several streams
+or chains can step together, which is what makes decode faster than the
+serial originals. Crystal is a new lattice; Grating evolves the rANS
+coder used by the ALICE O$^2$ framework. Their formats follow the same rule.
+Flash and Beam are general byte matchers. Crystal is the
+numeric core. Prism, Laser and Grating are the extensions for text,
+machine code and peaked integers. Mosaic and Oracle race several of these
+inside a tile. Table~\ref{tab:family} lists them in that order, and
+Figure~\ref{fig:line} shows the path a page takes through the shared
+filter, one codec and the frame.
+
+\begin{table}[t]
+  \centering
+  \caption{The eight Spectra8 codecs. Decode figures are the design band on one
+  core; measured points are in Section~\ref{sec:bench}. Grating has no level,
+  so its band is the 4- and 8-way integer rANS decoder.}
+  \label{tab:family}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}l l Y r@{}}
+    \toprule
+    Codec & Role & Model & Decode \\
+    \midrule
+    Flash  & ingestion       & byte-aligned LZ77, tokens written directly & 4--6\,GB/s \\
+    Beam   & general binary  & LZ77, split literal/length/offset streams, Huffman or rANS & 2--4\,GB/s \\
+    Crystal& numeric columns & static lattice, or BWT ranks into the same coder & 0.6--1.7\,GB/s \\
+    Prism  & text            & LZP, Burrows--Wheeler, MTF or a context mixer & hundreds of MB/s \\
+    Laser  & executables     & LZMA automaton, five decoupled range streams & 120--185\,MB/s \\
+    Grating& peaked integers & order-0 rANS on 1/2/4/8-byte symbols, raw escape tail & 1--2\,GB/s \\
+    Mosaic & mixed files     & per-tile race of ROLZ, mini-BWT and Crystal & $\sim$650\,MB/s \\
+    Oracle & predictor demo  & $k$-means contexts, affine residual & $\sim$630\,MB/s \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=1.5mm,
+    every node/.style={font=\small, align=center},
+    box/.style={draw, rounded corners=2pt, inner sep=3.5pt,
+                minimum height=1.9em, align=center},
+    codec/.style={box, minimum width=6.8em},
+    arr/.style={-{Stealth[length=1.8mm]}, semithick}
+  ]
+    \node[codec, fill=flash!25] (flash) {Flash};
+    \node[codec, fill=beam!18, below=of flash] (beam) {Beam};
+    \node[codec, fill=crystal!18, below=of beam] (crystal) {Crystal};
+    \node[codec, fill=prism!18, below=of crystal] (prism) {Prism};
+    \node[codec, fill=laser!18, below=of prism] (laser) {Laser};
+    \node[codec, fill=grating!28, below=of laser] (grating) {Grating};
+    \node[codec, fill=mosaic!18, below=of grating] (mosaic) {Mosaic};
+    \node[codec, fill=oracle!18, below=of mosaic] (oracle) {Oracle};
+    \coordinate (mid) at ($(prism.south)!0.5!(laser.north)$);
+    \coordinate (westmid) at (flash.west |- mid);
+    \coordinate (eastmid) at (flash.east |- mid);
+    \node[box, fill=black!5, minimum width=7.4em, left=16mm of westmid] (f)
+      {byte filter\\(optional)};
+    \node[box, fill=black!5, minimum width=4.4em, left=5mm of f] (in) {page};
+    \node[box, fill=black!5, minimum width=4.8em, right=16mm of eastmid] (out)
+      {Spectra8\\frame};
+    \path (f.east) -- ++(6mm,0) coordinate (busL);
+    \path (out.west) -- ++(-6mm,0) coordinate (busR);
+    \draw[arr] (in) -- (f);
+    \draw (f.east) -- (busL);
+    \draw (busL |- flash.west) -- (busL |- oracle.west);
+    \draw (busR |- flash.east) -- (busR |- oracle.east);
+    \draw[arr] (busR |- out.west) -- (out.west);
+    \foreach \n in {flash,beam,crystal,prism,laser,grating,mosaic,oracle} {
+      \draw[arr] (busL |- \n.west) -- (\n.west);
+      \draw (\n.east) -- (busR |- \n.east);
+    }
+  \end{tikzpicture}
+  \caption{One page, one optional filter, one codec, one frame. The eight
+  codecs are alternatives. Mosaic and Oracle each race several inner models
+  on a tile and keep the smallest.}
+  \label{fig:line}
+\end{figure}
+
+\subsection{Flash and Beam}
+
+Flash is an LZ77 coder with no entropy stage, built for ingestion. A token
+packs a literal run and a match length into one byte
+(\texttt{adv:3|wide:1|ml:4}). The top field stores the literal length plus
+the offset width, so the next token sits at one add from the current
+pointer and the decoder has no second field on its input chain. Offsets of
+at most 255 bytes take one extra byte; longer offsets, up to 64\,KiB, take
+two. The decoder copies with wide SIMD loads. Level~1 is this layout. From
+level~5 the encoder may add a small header for Huffman-coded lengths,
+compact extra bits and a repeat-offset cache; a block that does not shrink
+keeps the raw tokens, so the fast path remains available.
+
+Beam is the default codec for binary input. A hash-chain parser and a cache
+of recent offsets produce four streams --- literals, literal lengths, match
+lengths, offset codes --- each coded by canonical Huffman or interleaved
+rANS~\cite{duda2009}. On record data the low bits of a new offset are often
+a constant multiple of the stride, and those bits are coded as tokens. At
+higher levels the literal array itself may be handed to Crystal's static
+coder when that shrinks the block. Level~1 probes the hash table once.
+Levels~3 and~4 use a double hash table in the style of the fast zstd
+parser~\cite{zstd}. From level~5 the parser walks a hash chain lazily.
+Levels~10 and~11 replace the greedy parse by a forward shortest path whose
+edge costs come from the token histograms of a previous pass: level~10 is
+one pass over a moderate candidate set, level~11 (\texttt{--ultra}) refines
+twice over a wider set. Both also emit the level-9 parse and keep the
+smaller block. An optional Metal or HIP kernel can fill match candidates;
+entropy coding stays on the CPU, and GPU output is an ordinary frame.
+
+\subsection{Crystal}
+
+None of the eight codecs is a wrapper around an existing library. Flash,
+Beam, Prism and Laser implement more standard algorithms --- LZ77, BWT,
+LZMA --- written for this frame. Crystal does not. It introduces a new
+static record-lattice compression architecture that combines encode-time
+model selection, context-dependent residual coding, and interleaved rANS
+decoding. This note is the first description of that design. The pieces
+it uses are known: a minimum-description-length score~\cite{rissanen1978}
+chooses the stride, interleaved rANS~\cite{duda2009} codes the symbols, and
+levels 10 and 11 fall back to a bitwise context mixer~\cite{mahoney}. Each
+of those techniques is prior work; the contribution is the architecture
+that joins them. Related record and columnar models --- PAQ's stride
+detectors,
+JPEG-LS residuals, ALP's decimal mapping of floats~\cite{alp2023} ---
+share the problem, not the coder. ALP appears in this library only as a
+byte filter.
+
+That architecture has three parts:
+
+\begin{itemize}
+  \item \textbf{The lattice.} The page is a record of stride $S$, not a
+        byte stream. Each coded byte is a residual from a neighbour,
+        conditioned on one or two features that the encoder picks and then
+        merges into at most 64 static groups.
+  \item \textbf{The work split.} Every modelling decision is taken at
+        encode time and written as a few hundred bytes of tables. The
+        decoder never adapts, mixes or searches. Levels 1--9 change only
+        the encoder's search; the decode loop is the same.
+  \item \textbf{The format.} Those tables travel with 8 or 16 interleaved
+        rANS streams that step in lockstep, so each byte is a table lookup
+        on neighbours that have already been written.
+\end{itemize}
+
+Crystal shares the frame and the filters, and nothing of the token machinery.
+The encoder reads the page as a record of stride $S \in \{1,\dots,16\}$,
+chosen by a minimum-description-length score of the per-lane byte entropy
+(the stride that, with its tables, is cheapest to describe). Each lane is
+then one of three things. A constant lane ships its value. A lane whose
+coded size would be at least 8 bits per byte ships its bytes verbatim.
+Every other lane gets a base --- the symbol is coded relative to a
+neighbour --- and one or two context features: the previous byte, the byte
+two back, the same lane one or two records ago, the linear trend
+$2\cdot\mathrm{lat}_1 - \mathrm{lat}_2$, and a flag that the current
+record still matches the previous one. Feature values are merged into at
+most 64 groups by a dynamic program whose cost is the entropy of the
+merged histogram plus the bits the frequency table will occupy in the
+header: a finer partition wastes table bits, a coarser one wastes coded
+bits. One 12-bit table per group is quantised and written by a small coder
+that transmits each table relative to the previous one. A typical megabyte
+block carries well under a kibibyte of model.
+Section~\ref{sec:crystal-how} records why the stride search tries every
+width from 1 to 16, and why levels 1--3 may use the byte one record back
+as a coding base.
+
+The decoder, at every level from 1 to 9, does the same work per coded byte:
+pack the neighbours, map them to a group, look up a symbol, take one step of
+interleaved rANS, add the base. Sixteen streams run in lockstep from 64\,KiB
+upward (eight below that), spaced so that their output pointers miss the same
+L1 set. That interleave is a format choice, not a decoder trick: the
+encoder writes sixteen independent rANS states so the loop has no serial
+bit chain. Constant and raw lanes are filled before that loop, at a few
+instructions per byte. On columnar integers and floats this is the
+1.2--1.7\,GB/s band; on mixed records it is 600--800\,MB/s.
+
+Text is a poor fit for a two-byte lattice, because the useful context is the
+preceding words. From 64\,KiB, Crystal therefore prices a Burrows--Wheeler
+alternative on a 32\,KiB window and, when the estimate is close, encodes
+move-to-front ranks with the same static coder. The smaller payload is kept.
+Numeric pages usually pay for the probe and keep the lattice.
+
+Levels 10 and 11 leave the static coder. They are a bitwise context
+mixer~\cite{mahoney}: adaptive counters, logistic weights, a match model,
+and an ``expected byte'' flag on records. Encode and decode are symmetric
+and slow, a few megabytes per second, and about a percent smaller than the
+static coder on records. An experimental LSTM input can be mixed in at these
+levels (\texttt{SPECTRA8\_CRYSTAL\_LSTM}); it is a ratio experiment with
+floating-point state, not the learned profile mode of
+Section~\ref{sec:learned}. Section~\ref{sec:crystal-how} follows one page
+through both coders.
+
+\subsection{Prism}
+
+Prism is a remodel of the block-sorting path~\cite{bwt1994}, in the line of
+bzip2 and bzip3. The transform is the same; the format is not. A bzip2 or
+bzip3 block inverts one LF chain, so decode is a serial walk of the $L$
+column. Prism writes sixteen chain anchors into the block, and the inverse
+walks those chains at once. That is the faster decompression lane: the
+suffix array is still libsais, but the bitstream is laid out for a
+sixteen-way inverse rather than a single pointer. From level~5 an LZP
+pre-filter replaces long repeated phrases by an escape and a length, so
+the suffix array is not spent on boilerplate. Two entropy back ends then
+compete. On text, a context mixer codes the raw $L$ column from an
+order-0 bit tree, an order-1 context and a run-continuation map, without a
+move-to-front. On structured bytes, move-to-front, zero-run coding and
+segmented rANS (or an order-1 static model at the higher levels) are tried,
+and the smallest is kept. A block that does not shrink is stored verbatim.
+
+\subsection{Laser}
+
+Machine code repeats short, position-aligned sequences: a prologue, a call,
+a relocation, with one operand byte changed. Laser is a remodel of the LZMA
+state machine~\cite{lzma} --- twelve states, four repeat offsets, a one-byte
+short repeat, matched-literal trees conditioned on the byte at the repeat
+distance, and a position state modulo 4. Literals use $(l_c,l_p) = (3,0)$
+on x86-64 and $(2,2)$ on AArch64. What is new is the format. LZMA is one
+serial range coder: every flag, length, nibble and distance bit waits on
+the previous bit. Laser splits the same automaton into five streams
+(flags, lengths and slots, high literal nibble, low literal nibble, raw
+distance bits). The high nibble of a literal determines the next literal
+context, so it has its own stream; the uniform middle bits of a distance
+are a shift-and-mask on a raw stream, not a bit-by-bit walk. That is the
+faster decompression lane: the model is LZMA, the bitstream is not one
+chain. Levels 1--2 use a fast parser; from level 3 the parser is a forward
+dynamic program with live bit prices. x86 and AArch64 branch normalisation
+is built in when the frame filter has not already applied it. The window
+is 2\,MiB through level 8 and 4\,MiB from level 9.
+
+\subsection{Grating}
+
+Grating is an evolution of the rANS coder used by the ALICE O$^2$ framework:
+order-0 static tables on a stream of whole integers, not a remodel of a
+byte matcher. Crystal's lattice assumes a record: a stride, a neighbour, a
+trend. A column that is only a sharp peak plus a long rare tail has none
+of that. Grating reads the block as little-endian integers of width 1, 2,
+4 or 8 bytes, prices each width that divides the block, and keeps the
+cheapest.
+
+What is new relative to that coder is the symbol and the format that
+keeps decode on the fast lane. The alphabet is a frequency spectrum on the
+same 12-bit scale as the rest of the library, over the integers themselves
+rather than their bytes. A symbol whose count earns at least one slot is kept, up to 4095
+symbols. Everything rarer maps to one escape symbol, and those values are
+appended raw, in source order, so the rANS table never grows past 12 bits.
+A column with a single distinct value stores the width and that value.
+The coder is interleaved rANS with 16-bit renormalisation: four states
+below 4096 symbols, eight from there on. There is no model search and no
+level: the bitstream is the spectrum, the escape tail and the
+interleaved states. A payload that does not beat the raw bytes is stored.
+
+Grating has no level. From level~1 the bitstream does not change, and the
+default block is 1\,MiB. Level~0 is the Flash layout, as for every other
+codec, and Auto does not race Grating. Section~\ref{sec:rawint} measures it
+on the peaked integer columns it is built for.
+
+\subsection{Mosaic and Oracle}
+
+Mosaic is the codec for a mixed file: one block, many tiles, the smallest
+coder on each. Tile size is 32\,KiB at levels 1--3, 256\,KiB at level 4
+and 1\,MiB from level 5. A constant tile stores one byte; a tile under
+24 bytes is stored raw. Every other tile is a keep-smaller race.
+
+At levels 1--3 the racer is a lattice ROLZ. Matches are an index into an
+eight-slot recency list keyed by the last two or three bytes, plus an
+explicit copy from a far hash, from the last two offsets, or from a
+multiple of a detected stride 2, 4 or 8. From level 4 the default racer is
+a mini-BWT: the $L$ column under several symbolisations (raw, MTF,
+RUNA/RUNB), coded by static order-1 rANS or Huffman, and Crystal's BWT
+text pipeline as a whole-tile candidate. From level 5, on tiles of 4\,KiB
+or more, Crystal's lattice coder on the raw bytes joins the race. There is
+no adaptive range coder on the default path: decode is ranked copies, a
+small inverse BWT, or Crystal's table lookup, around 650\,MB/s. Ties
+prefer the Crystal payload unless a rival is more than one percent
+smaller, because that payload has no inverse BWT.
+
+Oracle is the learned-context demonstrator, not a production default.
+Auto does not enter it. It uses the same tiles as Mosaic. On each tile it
+clusters the 256 rows of $P(\mathrm{next}\mid\mathrm{prev})$ into 8
+contexts below level 5 and 16 from level 5, with two $k$-means passes at
+the low levels and up to eight at the high ones. Each cluster gets an
+affine predictor $a\cdot x + b$ in Q8 fixed point. The encoder then races
+the raw tile and the residual through learned rANS, Beam, Mosaic's
+mini-BWT and Crystal's lattice, and from level 7 also through XOR
+residuals at strides 2, 4 and 8. Decode is the winning inner coder plus,
+when a predictor won, a few multiplies to undo it. Crystal on the raw
+tile is kept unless a rival is more than one percent smaller, because it
+avoids the serial predictor and the inverse BWT. Oracle sits next to
+Crystal's learned profiles as a per-tile experiment: the profile reuses
+one lattice across pages, Oracle refits contexts on every tile and ships
+them in the frame.
+
+\subsection{OpenZL}
+\label{sec:openzl}
+
+OpenZL~\cite{openzl} is an optional comparison codec. A build that finds
+the library accepts \codec{openzl} and writes a native OpenZL frame. A
+build that does not find it leaves the codec unavailable. Auto does not
+race it, and the measurements in Section~\ref{sec:bench} do not include it.
+
+With no registered compressor the frame is OpenZL's generic serial graph:
+one byte buffer, and a level-selected LZ backend. Levels run from 1 to 22.
+Declaring a column of 1-, 2-, 4- or 8-byte little-endian elements selects
+the numeric graph instead. Through level~6 that graph is a fixed field
+transform. From level~7 it is the compression transformer, a small network
+per element width, run only while encoding. The bytes on disk are an
+ordinary OpenZL frame, so the OpenZL decoder does not need the graph that
+produced them.
+
+A learned compressor follows the same shape as a Crystal profile.
+\texttt{zli train} fits one to sample columns of a given width and writes
+a serialized compressor. The library registers those bytes under an id and
+later compresses with that id. Training needs the \texttt{zli} program.
+Compressing with a compressor that is already registered does not. The
+result is still a normal OpenZL frame.
+
+A record frontend, separate from the \texttt{LHC4} frame, is the layout
+OpenZL's SAO profile assumes: a fixed header and a list of field widths.
+Each column is offered to Crystal, to zstd and, when the width is 1, 2, 4
+or 8 bytes, to the numeric graph at level~7, and the smallest payload is
+kept. It is a way to compare a typed split with a whole-file codec. It is
+not a new Spectra8 block kind.
+
+\subsection{Choosing a codec}
+
+When no codec is given, the command-line tool samples the file. Text gets
+Prism at level 11 with 128\,MiB blocks and the word filter; an executable
+gets lzma at level 9 with the matching branch filter, when xz is linked;
+anything else gets Beam.
+
+\codec{auto} compresses with every available codec and walks the results
+from the fastest nominal decoder to the slowest (zstd, Beam, Crystal,
+Mosaic, Laser, Prism, lzma, bzip3). A slower decoder replaces the current
+winner when its size improvement clears \texttt{--auto-gain} percent per
+doubling of nominal decode time. The default gain is 1; a gain of 0 keeps
+the smallest output. On input recognised as machine code the race is zstd,
+Laser and lzma. The preset \texttt{root} races only zstd, Beam and Crystal,
+the three decoders that stay above a few hundred megabytes per second,
+which is the set intended for RNTuple pages. With
+\texttt{--auto-max-level} each candidate runs at its own highest effort
+instead of the requested level.
+
+\section{The level scale}
+\label{sec:levels}
+
+The integer level runs from 0 to 11. It is one knob with a different meaning
+in each codec: it changes the encoder's search, and often the default block
+size. Level 0 selects the Flash layout for every codec, in 256\,KiB blocks.
+Through level 9 the Crystal, Flash and Beam decoders do not change with the
+level. Levels 10 and 11 are the expensive end of whichever search the codec
+has. Table~\ref{tab:levels} maps the levels as the library implements them.
+Learned profiles are selected by a profile id, not by this scale; training
+defaults to level 5.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{What each level changes, by codec. Sizes are the default block
+  when \texttt{block\_log} is left unset; an explicit size always wins.}
+  \label{tab:levels}
+  \scriptsize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabularx}{\textwidth}{@{}l *{6}{Y}@{}}
+    \toprule
+    Codec & 1--2 & 3--4 & 5--8 & 9 & 10 & 11 \\
+    \midrule
+    Flash &
+      Raw tokens. &
+      Raw tokens. &
+      Optional Huffman and repeat offsets. &
+      Same. &
+      Same. &
+      Same. 256\,KiB. \\
+    Beam &
+      Single-probe hash. 256\,KiB. &
+      Double hash, then chains. 1\,MiB. &
+      Lazy chains. Literals may use Crystal. 1\,MiB. &
+      Deepest lazy parse. 2\,MiB. &
+      One optimal pass; greedy level 9 is also kept if smaller. 4\,MiB. &
+      Two optimal-parse refinements. 4\,MiB. \\
+    Crystal &
+      Two features, 16 groups. 2\,MiB. &
+      Pairs, trend and record-equality from 4. 32 groups. 2\,MiB. &
+      Every pair and both orders from 7. 64 groups. 2\,MiB. &
+      Full static search. Text stays on the static decoder. 4\,MiB. &
+      Bitwise context mixer, one stream. 1\,MiB. &
+      Same mixer as level 10. 1\,MiB. \\
+    Prism &
+      Entropy, no LZP. 1\,MiB. &
+      2\,MiB blocks. &
+      LZP from 5; order-1 mixer from 7. 2\,MiB. &
+      Full mixer trial. 4\,MiB. &
+      Same family. 4\,MiB. &
+      128\,MiB. The CLI text default, with the word filter. \\
+    Laser &
+      Fast parser. 2\,MiB. &
+      Optimal parser. 2\,MiB. &
+      Optimal parser. 2\,MiB. &
+      Optimal parser. 4\,MiB. &
+      Same. 4\,MiB. &
+      Same. 4\,MiB. \\
+    Grating &
+      \multicolumn{6}{>{\raggedright\arraybackslash}p{0.84\textwidth}@{}}{%
+        Unchanged. The integer width and the 4- or 8-way interleave are
+        chosen from the block. Default block 1\,MiB.} \\
+    Mosaic, Oracle &
+      32\,KiB tiles. Oracle: 8 clusters, two $k$-means passes. &
+      256\,KiB tiles at level 4. &
+      1\,MiB tiles. Oracle: 16 clusters. &
+      Deeper search inside the tile. &
+      Same. &
+      Same. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+For a numeric page that will be decoded in a tight loop, Crystal at level 5
+is the usual operating point: most of the static-search ratio, and the fast
+decoder. Level 9 spends more encode time for a small further gain. Levels 10
+and 11 are archival. For a binary blob, Beam at 1, 5 or 9 follows the usual
+fast, default and high ladder, and 10--11 are the optimal parser. For a text
+file, Prism at level 11 is what the tool selects on its own.
+
+\section{How Crystal works}
+\label{sec:crystal-how}
+
+Compression levels 1--9 and 10--11 employ two distinct algorithms that share
+a common stride detector and Crystal block format.
+
+Each compressed payload begins with a version byte followed by a \emph{kind}
+byte identifying the encoding method. \emph{Kind~3} represents the static
+lattice, while \emph{kind~4} applies a Burrows--Wheeler transform (BWT) as a
+preprocessing stage before lattice encoding. \emph{Kinds~1 and~2} use the
+bitwise mixer, with \emph{kind~2} additionally incorporating an expected-byte
+flag.
+
+Blocks smaller than 64~bytes, as well as blocks for which compression
+provides no size reduction, are stored uncompressed as \emph{kind~0},
+preserving the original bytes verbatim.
+
+Decompression is independent of the compression level: the decoder selects
+the appropriate decoding algorithm solely from the \emph{kind} byte, without
+requiring knowledge of the level used during encoding.
+
+Both ranges begin the same way. The stride $S$ is chosen from
+$\{1,\dots,16\}$ by a minimum-description-length
+score~\cite{rissanen1978} on a sample of at most 32\,KiB: the sum of the
+per-lane order-0 entropies $H(\mathrm{byte}\mid \mathrm{pos}\bmod S)$, plus
+a charge for describing one table per lane. A candidate replaces the current
+best only when its score is at least 0.2\% smaller. An i.i.d.\ record lands
+on its element width. Text and a byte plane land on $1$.
+
+An earlier search tried only $\{1,\dots,8,12,16\}$. A 10-byte record then
+fell on stride 5, and a 14- or 28-byte record on stride 7, so each lane
+held bytes from two fields. At level~5 that mix left 10-byte records 41\%
+larger than the same pages at stride 10, and the 28-byte records of a star
+catalogue 13\% larger than at stride 14. Widths the short list already
+contained, the usual 2-, 4- and 8-byte column, are unchanged at every
+level, including 5 and 9, and so is the decoder. Encode slows, to about
+$0.5$--$0.9\times$, only when the chosen stride is one the short list
+skipped, because the lane search then fits more lanes. Beam, Mosaic and
+Oracle still score the short list. Only the Crystal block encoder asks for
+every width.
+
+\texttt{SPECTRA8\_CRYSTAL\_PROTO} is a measurement switch for a version-2
+body. It may try strides 17--32 and two features of the next lower byte of
+a little-endian element: whether that byte carried, and its difference
+from the previous record. The body is kept only when it is smaller than
+the version-1 payload. The ordinary decoder, the GPU path and the learned
+profiles read version 1.
+
+\subsection{Levels 1--9: a static lattice}
+\label{sec:crystal-static}
+
+The page is $S$ lanes. Lane $\ell$ is the bytes at positions
+$\ell, \ell+S, \ell+2S, \ldots$ Every modelling choice is made by the
+encoder and written into the block. The decoder does not search, adapt or
+mix. Raising the level widens the encoder's search and, at level~9, the
+default block; the decode loop is the one described below at every level
+from 1 to~9. The default block is 2\,MiB through level~8 and 4\,MiB at
+level~9.
+
+A lane is one of three things, decided before any symbol is coded. If every
+byte of the lane is equal, the lane is constant and the header carries that
+byte. If the lane's estimated coded size is not strictly below eight bits
+per byte, the lane is raw and its bytes are copied verbatim into a section
+after the model. Every other lane is coded. A coded symbol is the byte
+minus a base, modulo 256. The base is one of: nothing, the previous byte,
+the byte two back, the same lane one or two records ago, or the linear trend
+$(2\cdot\mathrm{lat}_1 - \mathrm{lat}_2) \bmod 256$.
+
+The context is one or two features, each mapped onto a group. The features
+are the previous byte, the byte two back, the same lane one record back, the
+same lane two records back, the trend above, and a record-repeat flag that
+stays 1 while every earlier byte of the current record equals the byte one
+record back. A missing neighbour, before the start of a stream, is 0. Two
+features form a product context. The product is capped at 64 contexts per
+lane, and each feature is capped at 64 groups.
+Figure~\ref{fig:lattice} follows one coded byte through that lattice. The
+encoder has already chosen the base and the feature; the decoder only reads
+the neighbours that are already written, looks up one static table and takes
+one rANS step.
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}[
+      font=\footnotesize,
+      cell/.style={draw, minimum width=1.22cm, minimum height=0.78cm,
+                   inner sep=1pt, align=center, anchor=center},
+      head/.style={font=\scriptsize, align=center},
+      mode/.style={font=\scriptsize\itshape, text=black!60},
+      stage/.style={draw, rounded corners=2pt, align=center, inner sep=3.5pt,
+                    minimum height=2.05em, fill=crystal!8},
+      arr/.style={-{Stealth[length=1.6mm]}, semithick}
+    ]
+    \foreach \i/\x/\h in {0/0/{$\ell=0$},1/1.35/{$\ell=1$},2/3.85/{$\ell=2$},3/5.25/{$\ell=3$}}
+      \node[head] at (\x, 0.62) {\h};
+    \foreach \r/\lab in {0/{$r-2$},1/{$r-1$},2/{$r$}}
+      \node[head, anchor=east] at (-0.78, -\r*1.08) {\lab};
+
+    \node[cell, fill=black!7] (a0) at (0,     0) {$c$};
+    \node[cell, fill=black!7] (b0) at (0, -1.08) {$c$};
+    \node[cell, fill=black!7] (c0) at (0, -2.16) {$c$};
+    \node[cell] (a1) at (1.35,     0) {$\cdot$};
+    \node[cell] (b1) at (1.35, -1.08) {$\cdot$};
+    \node[cell, fill=beam!16] (c1) at (1.35, -2.16) {$c_1$};
+    \node[cell] (a2) at (3.85,     0) {$\mathrm{lat}_2$};
+    \node[cell, fill=crystal!16] (b2) at (3.85, -1.08) {$\mathrm{lat}_1$};
+    \node[cell, fill=crystal!32] (x) at (3.85, -2.16) {$x$};
+    \node[cell, fill=black!7] (a3) at (5.25,     0) {$k$};
+    \node[cell, fill=black!7] (b3) at (5.25, -1.08) {$k$};
+    \node[cell, fill=black!7] (c3) at (5.25, -2.16) {$k$};
+
+    \node[mode] at (0,    -2.82) {constant};
+    \node[mode] at (1.35, -2.82) {coded};
+    \node[mode] at (3.85, -2.82) {coded};
+    \node[mode] at (5.25, -2.82) {constant};
+
+    \draw[arr, crystal] (b2.south) -- (x.north);
+    \node[font=\scriptsize, crystal, fill=white, inner sep=1.5pt]
+      at ($(b2.south)!0.5!(x.north)+(-0.72,0)$) {base};
+    \draw[arr, beam] (c1.east) -- (x.west);
+    \node[font=\scriptsize, beam, fill=white, inner sep=1.5pt]
+      at ($(c1.east)!0.5!(x.west)$) {feature};
+
+    \node[stage, anchor=west] (s1) at (0, -3.85) {$(x-b)\bmod 256$};
+    \node[stage, anchor=west, right=4.2mm of s1] (s2) {group of $c_1$};
+    \node[stage, anchor=west, right=4.2mm of s2] (s3) {static table};
+    \node[stage, anchor=west, right=4.2mm of s3] (s4) {one rANS step};
+    \node[stage, anchor=west, fill=crystal!22, right=4.2mm of s4] (s5) {$+\,b = x$};
+    \draw[arr] (s1) -- (s2);
+    \draw[arr] (s2) -- (s3);
+    \draw[arr] (s3) -- (s4);
+    \draw[arr] (s4) -- (s5);
+  \end{tikzpicture}
+  \caption{Static lattice coding for stride $S=4$, the usual width of a
+  little-endian \texttt{float} or \texttt{int32}. Rows are records, columns
+  are lanes. Lanes $\ell=0$ and $\ell=3$ are constant, so the header stores
+  one byte and the rANS loop skips them. The byte $x$ is coded as a residual
+  from the base $b=\mathrm{lat}_1$, the same lane one record back. Its
+  context is the previous byte $c_1$, already decoded in this record; the
+  encoder's group map sends that value to one static frequency table. The
+  decoder reads the table, takes one rANS step and adds the base. A second
+  feature, the byte two records back, or the trend
+  $2\cdot\mathrm{lat}_1-\mathrm{lat}_2$, is the same lookup with a product
+  of two groups.}
+  \label{fig:lattice}
+\end{figure}
+
+Feature values are ordered either as unsigned bytes or as two's-complement
+bytes, and then partitioned by a dynamic program. The cost of merging an
+interval of values into one group is the entropy of the merged histogram,
+plus 24 bits for the table and 7.5 bits for each symbol the table contains,
+plus 9 bits for the boundary. A finer partition spends header bits; a
+coarser one spends coded bits. The program takes the partition with the
+smaller sum. Levels 1--6 try one order, chosen by a sign test on the
+histogram. From level~7 both orders are priced and the cheaper is kept.
+
+What the search is allowed to try grows with the level. A lane whose
+order-0 table already costs at most 0.02~bit per symbol plus one table is
+left without a context. From level~4 a lane that the level-1 search leaves
+without a context, and that still costs at least 7.5~bits per symbol, is
+also left there: the deeper programs do not recover a float mantissa or a
+hash. The record-back base is kept out of that first pass. Offering it
+there made 32-byte records about 0.6\% larger at level~5 and 0.9\% larger
+at level~9, because the pass then stopped lanes the full search still
+improves. Offering the base in the real search at levels 1--3 is what
+gives a monotonic integer column, offsets and event ids, a model. Without
+it those blocks came out 3 to 21 times larger than the same column at
+level~5. On a column the base does not help, levels 1--3 spend about
+10\% more encode time.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{What the static-lattice search may use. ``Record back'' and
+  ``two records back'' are available only when $S>1$. The byte two back is
+  a base only when $S=1$.}
+  \label{tab:crystal-search}
+  \small
+  \begin{tabularx}{\textwidth}{@{}lYY@{}}
+    \toprule
+    Levels & Bases and features & Groups \\
+    \midrule
+    1--3 &
+      No context and the previous byte. When $S>1$, the byte one record
+      back is a base as well as a feature. No second feature. One value
+      order. &
+      16 \\
+    4--5 &
+      The byte two back, two records back, the trend and the record-repeat
+      flag become features. A second feature is tried on the winning base.
+      The record-back base is already available from level~1. &
+      32 \\
+    6 &
+      The trend becomes a base. The pair search is unchanged. &
+      32 \\
+    7 &
+      Two records back becomes a base. Every base is searched, with pairs,
+      in both value orders. &
+      64 \\
+    8--9 &
+      The byte two back becomes a base when the stride is 1. Same search
+      as level~7. &
+      64 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Each group gets one frequency table on a 12-bit scale: the frequencies sum
+to 4096, and every symbol that occurred is given at least one
+count~\cite{duda2009}. The header is a small adaptive binary coder for the
+structure (stride, lane modes, which feature, which groups) and a raw bit
+stream for the frequency mantissas. Each table is sent relative to the
+previous table, so a lane that resembles its neighbour does not repeat the
+mantissa. A typical block carries well under a kibibyte of model.
+
+The symbols then go into interleaved rANS streams that step in
+lockstep~\cite{duda2009}. From 64\,KiB there are 16 streams, in two groups
+of eight; smaller blocks halve the count while a stream would hold fewer
+than 4096~bytes. The streams are spaced so that their output addresses do
+not fall in the same L1 set. The decoder, for each coded byte, packs the
+neighbours that have already been written, maps them through the group
+tables, takes one rANS step and adds the base. Constant and raw lanes are
+filled before that loop and only shift into the neighbour history. On
+columnar integers and floats this is the 1.2--1.7\,GB/s band; on mixed
+records it is 600--800\,MB/s.
+
+Text is a poor fit for a two-byte lattice, because the useful context is
+the preceding words. From 64\,KiB the encoder therefore prices a
+Burrows--Wheeler alternative~\cite{bwt1994}. Two gates run first. A lattice
+payload already under 1\% of the input is kept: the inverse transform would
+slow the decoder for nothing. Otherwise a 32\,KiB window from the middle of
+the block is lattice-coded at level~1 and given an order-1 BWT estimate,
+and the full suffix sort runs only when that estimate is within 5\% of the
+window's lattice size. The transform is then move-to-front, a zero-run
+symbol for a run of rank~0, and the same static coder at stride~1. The BWT
+payload replaces the lattice only when it is at least 3\% smaller. Decode
+is the static loop, an inverse move-to-front, and a 16-chain inverse
+Burrows--Wheeler walk. Numeric pages usually fail the window test and keep
+the lattice.
+
+\subsection{Levels 10 and 11: a bitwise context mixer}
+\label{sec:crystal-cm}
+
+Levels 10 and 11 leave the static coder. They are one bitwise context
+mixer~\cite{mahoney}, not two. The level does not add models, streams or a
+deeper parse between 10 and~11; both use the wide ensemble, and the default
+block drops to 1\,MiB so the per-thread tables stay bounded. Encode and
+decode run the same model. There is no separate fast decoder. A page comes
+out a few megabytes per second, about a percent smaller than the static
+coder on records.
+
+The byte is coded most-significant bit first by a 32-bit arithmetic coder.
+Several context models vote, a logistic mixer combines the votes, and every
+counter and every mixer weight is updated from the bit just coded. A
+counter is a probability of a 1, learned at a rate near $1/(n+1.5)$ until
+its hit count reaches 1023. The mixer sees the votes in the stretch domain,
+as a fixed-point $\log(p/(1-p))$, forms a weighted sum with a bias, and
+squashes the sum back to a 12-bit probability. Weights move by the bit
+error. Two secondary maps then nudge that probability: the first in the
+context of the partial byte and the lane, the second in a hash of the
+partial byte, the previous byte and the lane.
+Figure~\ref{fig:mixer} is one bit of that loop. Encode and decode follow the
+same arrows.
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}[
+      font=\footnotesize,
+      box/.style={draw, rounded corners=2pt, align=center, inner sep=3.2pt,
+                  minimum height=1.85em},
+      bit/.style={draw, minimum width=0.52cm, minimum height=0.52cm,
+                  inner sep=0pt, anchor=center, font=\scriptsize},
+      voter/.style={box, fill=black!5, minimum width=3.55cm, anchor=west},
+      stage/.style={box, fill=crystal!12, minimum width=2.55cm},
+      arr/.style={-{Stealth[length=1.6mm]}, semithick},
+      lab/.style={font=\scriptsize, fill=white, inner sep=1.4pt}
+    ]
+    \node[font=\scriptsize, anchor=west] at (0, 0.72) {one byte, most-significant bit first};
+    \foreach \i in {0,...,7}
+      \node[bit, fill=black!6] (b\i) at (0.26+\i*0.58, 0.22) {};
+    \node[bit, fill=crystal!35] at (0.26, 0.22) {$b_7$};
+    \node[bit] at (0.84, 0.22) {$b_6$};
+    \node[bit] at (1.42, 0.22) {$b_5$};
+    \node[bit] at (2.00, 0.22) {$b_4$};
+    \node[bit] at (2.58, 0.22) {$b_3$};
+    \node[bit] at (3.16, 0.22) {$b_2$};
+    \node[bit] at (3.74, 0.22) {$b_1$};
+    \node[bit] at (4.32, 0.22) {$b_0$};
+
+    \node[voter] (exp) at (0, -0.85) {expected byte};
+    \node[stage, anchor=west] (eq) at (4.55, -0.85) {equal?};
+    \node[box, fill=mosaic!14, anchor=west, minimum width=3.5cm] (hit) at (7.55, -0.85)
+      {yes: the byte is written};
+    \draw[arr] (exp.east) -- (eq.west);
+    \draw[arr, mosaic] (eq.east) -- (hit.west);
+
+    \node[voter] (ctx) at (0, -2.05) {12 context counters};
+    \node[voter] (mch) at (0, -2.85) {match model};
+    \node[voter] (exc) at (0, -3.65) {exclusion};
+    \node[stage, anchor=west, minimum width=2.9cm, minimum height=2.15cm]
+      (mix) at (4.55, -2.85) {logistic mixer};
+    \node[stage, anchor=west] (sse) at (8.35, -2.85) {two SSE maps};
+    \node[stage, fill=crystal!28, anchor=west, minimum width=1.7cm] (out) at (11.7, -2.85) {one bit};
+
+    \draw[arr, crystal, dashed] (eq.south) -- (eq.south |- mix.north);
+    \node[lab, text=crystal, anchor=west]
+      at ($(eq.south)!0.55!(eq.south |- mix.north)+(0.08,0)$) {no};
+
+    \draw[arr] (ctx.east) -- (mix.west |- ctx.east);
+    \draw[arr] (mch.east) -- (mix.west);
+    \draw[arr] (exc.east) -- (mix.west |- exc.east);
+    \draw[arr] (mix.east) -- (sse.west);
+    \draw[arr] (sse.east) -- (out.west);
+
+    \draw[dashed] (out.south) -- ++(0,-1.15) -| (0.4,-4.55);
+    \node[lab] at (6.3, -4.55) {update counters and weights};
+  \end{tikzpicture}
+  \caption{The level 10 and 11 context mixer, for one bit. The byte is
+  visited from $b_7$ down to $b_0$; the shaded bit is the one in the loop.
+  Each of twelve hashed contexts holds a counter for that partial byte, and
+  the match model adds the bit predicted by a repeated string. A logistic
+  mixer turns those votes into one probability. Two secondary estimation
+  maps, conditioned on the partial byte, nudge it, and a 32-bit arithmetic
+  coder emits the bit. The dashed return is the learning step: counters and
+  weights move before the next bit, and the decoder does the same update, so
+  the two sides never exchange the model. The top row is kind~2 only. When
+  the byte equals the expected byte the eight bits are skipped; on a miss,
+  the exclusion input down-weights that byte while the partial bits still
+  follow it. Kind~1 has no top row and starts at the counters.}
+  \label{fig:mixer}
+\end{figure}
+
+The contexts are hashed. A short ensemble keeps the first of them, and
+levels 10 and 11 keep all twelve. On a record ($S>1$) they are, in order:
+the lane; the bytes of the current record coded so far, alone and as a
+hash; the byte one record back; the three preceding bytes; a longer byte
+history; the pair of bytes one and two records back; that pair together
+with the record prefix; the trend $(2\cdot\mathrm{lat}_1-\mathrm{lat}_2)$
+with the record prefix; and the previous byte. On a byte stream ($S=1$)
+the lane contexts are replaced by the block's position, in sixteenths, and
+by byte histories of order 1 through 6, including histories that skip a
+byte or keep only the high bits. Each hash selects a bucket of 16
+counters, one per state of the nibble currently being coded. The three
+lowest-order models use 8, 13 and 16 bucket bits; the rest use about half
+as many buckets as the block has bytes, capped at 17 bits.
+
+A match model sits beside those counters. The previous four bytes hash to
+a position. When the bytes before that position agree for at least four
+bytes, and the match lies in a stream that has already coded it, the
+expected next bit and the match length become two further mixer inputs. A
+long match bypasses the mixer and codes from the match counter alone.
+
+When at least 10\% of a 32\,KiB sample equals the byte one stride back, the
+block is kind~2 and each byte is first a flag: is this the expected byte?
+The expected byte is the byte one record back, or the previous byte when
+$S=1$. It is replaced by the match byte only when the match has been the
+better guess by a wide margin. A hit writes the expected byte and skips
+the eight bits. A miss codes the byte bitwise, with an exclusion input:
+while the partial byte still follows the expected byte, the expected next
+bit is down-weighted. Records take this path; text usually does not,
+because the flag would displace the match model.
+
+The model tables are shared. The arithmetic coders are not. Without the
+flag there is one stream, so the match model sees the whole block. With
+the flag there are four, split on stride boundaries, which gives the bit
+loop more independent work at a small cost in match history. Either way
+the streams step in lockstep, one bit of each before the next bit.
+
+An experimental LSTM byte predictor can be added at these levels
+(\texttt{SPECTRA8\_CRYSTAL\_LSTM}). It contributes two mixer inputs, read
+off the prefix sums of a next-byte distribution, and forces a single
+stream. The state is IEEE floating point, so the block decodes only on a
+build with the same arithmetic. It is a ratio experiment. It is not the
+learned profile of Section~\ref{sec:learned}, which reuses the static
+lattice of levels 1--9.
+
+\section{Learned profiles in Crystal}
+\label{sec:learned}
+
+The static coder of levels 1--9 rediscovers its model on every page and writes
+the frequency tables into the block. On a 128\,KiB RNTuple page that header is
+a few hundred bytes to about two kibibytes, and the search is most of the
+encode time. But the pages of one column are draws from one distribution. A
+learned profile fits the lattice once, on a sample, and every later page of
+that column names the profile instead of carrying it.
+
+\subsection{What is stored, and where}
+
+A profile block stores an identifier, a stream count, and the rANS bytes. The
+frequency tables stay in the process: the four built-in profiles are compiled
+into the library, and a custom profile is registered under an integer id of
+at least 5. Export writes the model to a byte string
+(\texttt{export\_profile\_model}); a reader reconstructs it with
+\texttt{register\_profile\_model} before decoding. A block whose id is unknown
+to the decoder is rejected. The frame itself stays an ordinary Crystal block,
+so seek tables, checksums and block-parallel decode apply unchanged.
+
+The encoder compares the page's exact cost under the profile with the
+trainer's estimate of a freshly fitted model. When the profile is more than
+3\% larger, the page is written as an ordinary dynamic Crystal block.
+Constant lanes, and lanes the profile cannot code or would code at 8 bits
+per byte or more, are marked in a two-bit lane mask and skipped by the rANS
+loop. The round trip stays exact on input the sample never saw.
+
+If the profile carries an element transform, the first element of the page
+is stored raw: a delta is undefined at the start of a page, and a monotonic
+column drifts from page to page, so the model sees residuals with a zero
+origin rather than absolute byte values.
+
+\subsection{The four built-in profiles}
+
+Each built-in profile is a hand-set lattice of the same shape the trainer
+would emit, quantised to 12-bit frequencies.
+
+\begin{description}
+  \item[Float kinematics (id 1).]
+    Stride 4, for an IEEE-754 binary32 column such as $p_T$, $\eta$, $\phi$,
+    mass or energy. The low mantissa byte is coded as a flat order-0 table.
+    The three upper lanes are coded as a difference from the same lane of the
+    previous record, with a Laplacian-shaped table that gets sharper toward
+    the sign and exponent.
+  \item[Poisson counts (id 2).]
+    Stride 4, for multiplicities, track counts and small offsets. The low
+    byte follows a Poisson shape with mean 4. The three high bytes are almost
+    surely zero.
+  \item[Monotonic integers (id 3).]
+    Stride 4, for event numbers, timestamps and entry identifiers. Every lane
+    is a difference from the previous record. The low byte spikes at $+1$,
+    with smaller mass at $0$ and $+2$; the high bytes spike at a difference
+    of zero, which is where a carry fails to happen.
+  \item[Text (id 4).]
+    Stride 1. The previous byte is quantised into eight classes --- space and
+    controls, vowels, other lower case, upper case, digits, punctuation, the
+    rest of ASCII, and non-ASCII --- and each class has its own static table
+    biased toward English letters and a few markup characters.
+\end{description}
+
+These four are starting points for columns that look like the description. A
+column with its own width or its own histogram should be trained.
+
+\subsection{Training a custom profile}
+
+\texttt{train\_and\_register\_profile(id, sample, stride, level)} runs the
+level's lattice search (the default level is 5) on the sample and registers
+the resulting tables under \texttt{id}. For element widths 2, 4 and 8 it
+also trains the plain delta and the zig-zag delta, and keeps a transform
+when the exact coded size of the sample improves. On a sample whose lane
+histograms drift from the first half to the second --- offsets, timestamps,
+event numbers --- the absolute bytes say little about the next page, so a
+transform is accepted even when it is up to 2\% larger on the sample. Floats
+and small counts fail that gate and pay for one training only. The chosen
+transform is part of the exported model bytes.
+
+Unseen symbols receive a frequency only inside the sample's support, the
+interval of observed symbols plus a margin, and only in minor contexts. A
+page that needs a symbol outside that support takes the raw-lane or the
+dynamic-block escape described above, so a profile cannot fail a round trip
+by being too narrow.
+
+Decode binds the registered tables and runs the same 16-way rANS loop as a
+dynamic block, with the group maps already scaled. There is no model search
+and no table on the page. On CMS Open Data NanoAOD pages, Apple M5 (32\,GB of RAM),
+the lane-specialised body of this path measures 684\,MB/s, up from
+500\,MB/s for the generic feature loop. Columnar pages whose high lanes are
+constant skip the coder entirely, which is the regime in which the
+library's columnar decode sits above 1\,GB/s.
+
+A profile is per column, or per thread via \texttt{set\_thread\_profile},
+which is the hook a ROOT integration uses when many pages of one column are
+compressed together. The page size stays 128\,KiB, so a reader still seeks
+to one page and still runs pages on separate cores.
+
+\subsection{What this mode is not}
+
+Oracle also learns contexts, per tile, and ships them in the frame; Auto
+ignores it. Crystal levels 10 and 11 adapt a bitwise mixer while decoding,
+so encode and decode cost the same, and the LSTM input to that mixer is an
+opt-in experiment. A learned profile is neither: it is the static coder with
+the search moved offline. One model, many pages, a table-driven decoder,
+and a per-page escape when the model does not fit.
+
+\section{Benchmarks}
+\label{sec:bench}
+
+The numbers in this section are the project's measurements based on library
+version 2.0.0, all taken on an Apple M5 (32\,GB of RAM). The machine has
+10 cores; the tool
+uses one thread except where a row says otherwise. The run is
+\texttt{bench --verdict}, 16 October 2026, seed \texttt{0xabcdef}. Ratio is
+total input over total output. Throughput is the harmonic mean across the
+datasets in a set. Where a filter is on, the entropy detector scores a
+16\,KiB sample, the same transform is applied outside every codec, and the
+smaller of the raw and filtered encodings is kept. The in-library per-block
+trial is off, so a filter cannot hide inside one codec's timer. Scientific
+columns are 22 synthetic datasets of 128\,KiB (binary, and int16/32/64 plus
+float/double under binomial, Gaussian and Poisson margins). Text is
+\texttt{enwik8}~\cite{enwik}, the 100\,MB file and a shorter slice. Binaries
+are unstripped shared libraries, as whole files and as mid-file slices, and
+the last set is peaked integer columns. On an EPYC 7316 the scientific
+ratios are the same and the Spectra8 decode rates fall by about half. Every
+point round-trips.
+
+\subsection{Scientific columns}
+
+Figure~\ref{fig:sci} plots compression ratio against single-thread decode
+rate. The useful frontier is the upper right. Flash and zstd own the right
+edge. Crystal at levels 5 and 9, with Mosaic and Oracle beside them, own the
+top at several hundred megabytes per second. Prism, bzip3 and lzma reach a
+similar ratio only after the decoder has dropped below about 120\,MB/s.
+Crystal at level 11 has the best ratio in the set and the slowest decoder:
+context mixing, 4.8\,MB/s.
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.96\textwidth,
+      height=8.4cm,
+      xmode=log,
+      xlabel={Single-thread decode (MB/s)},
+      ylabel={Compression ratio (in/out)},
+      xmin=2.2, xmax=9000,
+      ymin=2.35, ymax=3.32,
+      grid=both,
+      grid style={black!12},
+      major grid style={black!18},
+      tick label style={font=\small},
+      label style={font=\small},
+      legend style={font=\scriptsize, cells={anchor=west}, at={(0.02,0.02)}, anchor=south west,
+                    fill=white, fill opacity=0.92, text opacity=1, draw=black!30},
+      legend cell align={left},
+      clip=false,
+    ]
+      \addplot[only marks, mark=triangle*, mark size=2.6pt, flash, forget plot]
+        coordinates {(4024.7,2.490)};
+      \addplot[only marks, mark=square*, mark size=2.2pt, beam]
+        coordinates {(1979.7,2.821) (1880.3,2.976) (1219.1,3.040) (1353.3,3.081)};
+      \addplot[only marks, mark=*, mark size=2.2pt, crystal]
+        coordinates {(829.4,3.048) (685.3,3.133) (735.2,3.143) (4.8,3.165)};
+      \addplot[only marks, mark=otimes*, mark size=2.4pt, prism, forget plot]
+        coordinates {(34.6,3.119)};
+      \addplot[only marks, mark=diamond*, mark size=2.6pt, mosaic, forget plot]
+        coordinates {(726.3,3.117)};
+      \addplot[only marks, mark=pentagon*, mark size=2.6pt, oracle, forget plot]
+        coordinates {(748.5,3.137)};
+      \addplot[only marks, mark=x, mark size=2.4pt, ref]
+        coordinates {(2077.6,2.884) (2065.7,2.973)};
+      \addplot[only marks, mark=+, mark size=2.8pt, ref]
+        coordinates {(118.3,3.002)};
+      \addplot[only marks, mark=asterisk, mark size=2.8pt, ref]
+        coordinates {(28.5,3.118)};
+      \legend{Beam, Crystal, zstd, lzma, bzip3}
+      \node[font=\scriptsize, anchor=south, flash] at (axis cs:4024,2.52) {Flash};
+      \node[font=\scriptsize, anchor=south, crystal] at (axis cs:4.8,3.20) {Crystal L11};
+      \node[font=\scriptsize, anchor=west, prism] at (axis cs:48,3.119) {Prism L9};
+      \node[font=\scriptsize, anchor=south, ref] at (axis cs:118,3.04) {lzma};
+      \node[font=\scriptsize, anchor=north, ref] at (axis cs:28.5,3.08) {bzip3};
+      \node[font=\scriptsize, anchor=south, crystal] at (axis cs:735,3.17) {Crystal L9};
+      \node[font=\scriptsize, anchor=north west, beam] at (axis cs:1400,3.09) {Beam ultra};
+      \node[font=\scriptsize, anchor=west, ref] at (axis cs:2500,2.92) {zstd};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Synthetic scientific columns, 22 datasets of 128\,KiB, filters on,
+  Apple M5 (32\,GB of RAM), one thread. Mosaic L9 (diamond) and Oracle L9 (pentagon)
+  sit on the Crystal L5/L9 cluster.}
+  \label{fig:sci}
+\end{figure}
+
+\begin{table}[!htbp]
+  \centering
+  \caption{The same scientific run, selected rows. Ratio is total input over
+  total output. Throughput is the harmonic mean across the 22 datasets.
+  \texttt{+flt} is the shared external filter; the in-library per-block filter
+  trial is off so the speeds are comparable.}
+  \label{tab:sci}
+  \footnotesize
+  \begin{tabular}{@{}l r r r@{}}
+    \toprule
+    Configuration & Ratio & Encode MB/s & Decode MB/s \\
+    \midrule
+    Flash \texttt{+flt}            & 2.490 & 1256.6 & 4024.7 \\
+    Beam L1 \texttt{+flt}          & 2.821 &  458.8 & 1979.7 \\
+    Beam L5 \texttt{+flt}          & 2.976 &   51.4 & 1880.3 \\
+    Beam L9 \texttt{+flt}          & 3.040 &   15.0 & 1219.1 \\
+    Beam ultra \texttt{+flt}       & 3.081 &    3.8 & 1353.3 \\
+    zstd L5 \texttt{+flt}          & 2.884 &  529.1 & 2077.6 \\
+    zstd L22 \texttt{+flt}         & 2.973 &   12.8 & 2065.7 \\
+    Prism L9 \texttt{+flt}         & 3.119 &   12.6 &   34.6 \\
+    Mosaic L9 \texttt{+flt}        & 3.117 &    2.9 &  726.3 \\
+    Oracle L9 \texttt{+flt}        & 3.137 &    1.2 &  748.5 \\
+    Crystal L1 \texttt{+flt}       & 3.048 &   31.0 &  829.4 \\
+    Crystal L5 \texttt{+flt}       & 3.133 &   18.7 &  685.3 \\
+    Crystal L9 \texttt{+flt}       & 3.143 &    3.5 &  735.2 \\
+    Crystal L11 \texttt{+flt}      & 3.165 &    5.4 &    4.8 \\
+    lzma P6 \texttt{+flt}          & 3.002 &   15.8 &  118.3 \\
+    bzip3, 8\,MiB \texttt{+flt}    & 3.118 &   19.3 &   28.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Two points stand out. Raising Beam from level 5 to ultra buys about three
+percent of ratio and keeps a decoder above 1\,GB/s; the optimal parser is
+an encode-time cost. Crystal at level 5 is ahead of lzma and of zstd's
+strongest level, and its decoder is several times faster than lzma's. The
+level-11 Crystal row is a different codec in practice: the mixer, not the
+lattice.
+
+On this run, \codec{auto} at level 5 with a 5\% gain kept a ratio of 3.128
+and a decode rate of 943\,MB/s, choosing zstd on 5 of 22 datasets, Beam on 5
+and Crystal on 12. Dropping the gain to zero raised the ratio to 3.176 and
+cut decode to 174\,MB/s, because bzip3 and Prism then win some pages.
+
+\subsection{Text}
+
+\texttt{enwik8} is the first $10^8$ bytes of the English Wikipedia XML dump.
+Figure~\ref{fig:text} and Table~\ref{tab:text} compare ratio and single-thread
+speed on that file. Prism at level 11 in one 128\,MiB block is the smallest
+Spectra8 result in the set, a fraction ahead of bzip3 at the same block size
+(20\,742\,407 bytes against 20\,749\,615, ratio 4.821). zstd at level 22 and
+lzma at level 9 land near ratio 4. Crystal at level 5 is smaller than zstd at
+level 5 and decodes at 38\,MB/s on this corpus, because the BWT text path is
+not the lattice fast path; its level-11 mixer is smaller again and decodes
+at a few hundred kilobytes per second.
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar,
+      width=0.86\textwidth,
+      height=7.6cm,
+      xlabel={Compression ratio on \texttt{enwik8}},
+      symbolic y coords={zstd 5, Crystal 5, Prism 1, Crystal 11, zstd 22, lzma 9, Prism 11 / 8 MiB, bzip3 / 128 MiB, Prism 11 / 128 MiB},
+      ytick=data,
+      xmin=2.6, xmax=5.7,
+      nodes near coords,
+      every node near coord/.append style={font=\scriptsize, /pgf/number format/fixed, /pgf/number format/precision=3},
+      tick label style={font=\small},
+      label style={font=\small},
+      enlarge y limits=0.08,
+      bar width=7pt,
+    ]
+      \addplot[fill=crystal!70, draw=crystal] coordinates {
+        (2.967,zstd 5)
+        (3.403,Crystal 5)
+        (3.403,Prism 1)
+        (3.814,Crystal 11)
+        (3.957,zstd 22)
+        (4.022,lzma 9)
+        (4.254,Prism 11 / 8 MiB)
+        (4.819,bzip3 / 128 MiB)
+        (4.821,Prism 11 / 128 MiB)
+      };
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Ratio on the 100\,MB \texttt{enwik8} corpus, Apple M5 (32\,GB of RAM). Prism
+  level 11 rises from 4.25 at 8\,MiB blocks to 4.82 at 128\,MiB.}
+  \label{fig:text}
+\end{figure}
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Text, 100\,MB \texttt{enwik8}, Apple M5 (32\,GB of RAM), one thread. A single
+  128\,MiB block cannot use further cores. Word-normalised Prism is the
+  smallest result.}
+  \label{tab:text}
+  \footnotesize
+  \begin{tabular}{@{}l r r r@{}}
+    \toprule
+    Configuration & Ratio & Encode MB/s & Decode MB/s \\
+    \midrule
+    Prism L11, 128\,MiB          & 4.821 & 15.2 & 18.0 \\
+    bzip3, 128\,MiB              & 4.819 & 11.6 & 10.0 \\
+    Prism L11, 8\,MiB            & 4.254 & 14.3 & 18.6 \\
+    Prism L6, 8\,MiB             & 3.720 & 26.2 & 70.6 \\
+    Prism L1, 8\,MiB             & 3.403 & 45.0 & 118 \\
+    Prism L11 + word filter, 128\,MiB & 4.828 & 5.2 & 19.6 \\
+    lzma level 9                 & 4.022 &  0.3 & 30.4 \\
+    zstd level 22                & 3.957 &  0.3 & 279 \\
+    Crystal level 11             & 3.814 &  0.4 &  0.3 \\
+    Crystal level 5              & 3.403 &  5.2 & 38.0 \\
+    zstd level 5                 & 2.967 & 21.5 & 216 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The word filter is the text-side analogue of the numeric shuffle. It maps
+frequent words, tags and entities onto single-byte tokens and lifts case out
+into a flag. On this corpus the filtered intermediate is 87.9\,MB, and Prism
+level 11 then reaches 20\,713\,377 bytes (ratio 4.828). The filter also
+speeds up the suffix sort, because long repeated phrases have already
+collapsed.
+
+Sixteen-chain LF inversion is why a multi-block Prism frame scales across
+cores and a single huge bzip3 block does not. At 16\,MiB blocks Prism
+level 11 decodes at 64\,MB/s on ten cores, against about 10\,MB/s for
+bzip3, whose 100\,MB file is only a handful of blocks.
+
+\subsection{Binaries}
+
+Figure~\ref{fig:bin} and Table~\ref{tab:bin} cover three sets: 41 unstripped
+x86-64 shared objects (24.8\,MiB), 34 AArch64 Mach-O bundles (3.9\,MiB), and
+24 mixed build binaries (17.3\,MiB). Laser at level 5 matches lzma preset 6
+on the two architecture-homogeneous sets (4.74$\times$ and 5.50$\times$) and
+is slightly smaller on the mixed set (3.39$\times$ against 3.38$\times$).
+Single-thread decode is 120--185\,MB/s, 26--45\% above lzma on these files.
+zstd remains the fast decoder, near 2\,GB/s, at a clearly lower ratio.
+Across independent blocks, Laser with a full thread pool reaches about
+800\,MB/s on the mixed set; lzma's single range coder stays at its one-thread
+rate inside a frame.
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{groupplot}[
+      group style={group size=2 by 1, horizontal sep=1.5cm},
+      width=0.46\textwidth,
+      height=5.6cm,
+      ybar,
+      symbolic x coords={x86-64, arm64, mixed},
+      xtick=data,
+      tick label style={font=\small},
+      label style={font=\small},
+      enlarge x limits=0.25,
+      ymin=0,
+    ]
+      \nextgroupplot[ylabel={Ratio}, ymax=6.6, bar width=7pt,
+        title style={font=\small}, title={Ratio},
+        legend style={font=\scriptsize, at={(0.98,0.98)}, anchor=north east,
+                      legend columns=1, draw=black!25, fill=white, fill opacity=0.95, text opacity=1}]
+        \addplot[fill=laser!75, draw=laser] coordinates {(x86-64,4.735) (arm64,5.498) (mixed,3.392)};
+        \addplot[fill=ref!35, draw=ref] coordinates {(x86-64,4.740) (arm64,5.507) (mixed,3.376)};
+        \addplot[fill=beam!50, draw=beam] coordinates {(x86-64,4.338) (arm64,4.929) (mixed,3.084)};
+        \legend{Laser L5, lzma P6, zstd L19}
+      \nextgroupplot[ylabel={Decode MB/s}, ymode=log, ymax=4000, ymin=40,
+        bar width=7pt, title={Decode, one thread}]
+        \addplot[fill=laser!75, draw=laser] coordinates {(x86-64,142.6) (arm64,183.0) (mixed,119.3)};
+        \addplot[fill=ref!35, draw=ref] coordinates {(x86-64,101.9) (arm64,126.1) (mixed,104.5)};
+        \addplot[fill=beam!50, draw=beam] coordinates {(x86-64,1800) (arm64,2100) (mixed,1700)};
+    \end{groupplot}
+  \end{tikzpicture}
+  \caption{Shared libraries and build binaries, filters on (branch
+  normalisation included), Apple M5 (32\,GB of RAM), one thread. zstd decode is 1.8, 2.1
+  and 1.7\,GB/s on the three sets. Laser level 9 matches
+  these ratios and is within a few percent of the level-5 decode rate.}
+  \label{fig:bin}
+\end{figure}
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Binary sets. Ratio and one-thread decode. The mixed-set Laser
+  figure with all cores is about 800\,MB/s.}
+  \label{tab:bin}
+  \footnotesize
+  \begin{tabular}{@{}l l r r@{}}
+    \toprule
+    Set & Codec & Ratio & Decode MB/s \\
+    \midrule
+    \multirow{3}{*}{x86-64, 24.8\,MiB}
+      & Laser L5 \texttt{+flt} & 4.735 & 142.6 \\
+      & lzma P6 \texttt{+flt}  & 4.740 & 101.9 \\
+      & zstd L19 \texttt{+flt} & 4.338 & 1800 \\
+    \addlinespace
+    \multirow{3}{*}{AArch64, 3.9\,MiB}
+      & Laser L5 \texttt{+flt} & 5.498 & 183.0 \\
+      & lzma P6 \texttt{+flt}  & 5.507 & 126.1 \\
+      & zstd L19 \texttt{+flt} & 4.929 & 2100 \\
+    \addlinespace
+    \multirow{3}{*}{mixed, 17.3\,MiB}
+      & Laser L9 \texttt{+flt} & 3.401 & 123.4 \\
+      & lzma P6 \texttt{+flt}  & 3.376 & 104.5 \\
+      & zstd L19 \texttt{+flt} & 3.084 & 1700 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Branch normalisation is a large part of these ratios. On the x86-64 set it
+lifts Beam level 5 from 3.32 to 3.53, Crystal level 5 from 3.01 to 3.16, and
+lzma preset 6 from a lower raw baseline up to the 4.74 reported above. The
+filter is selected because the bytes decode as instructions, not by a local
+entropy probe, which would miss it: a rewritten displacement does not change
+adjacency statistics, it creates long-range repeats.
+
+\subsection{The numerical set, with and without a filter}
+\label{sec:verdict}
+
+The 22 scientific columns are shown raw and then filtered: one binary
+buffer, the binomial, Gaussian and Poisson families at int16/32/64 and
+float/double, and wave, ramp, timestamp, decimal and x86 code.
+Table~\ref{tab:flt} is that pair. Lift is the relative change in the
+ratio, $r_{+}/r_{0}-1$. The file shrinks by the smaller fraction
+$1-r_{0}/r_{+}$, because ratio is already a reciprocal of size.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Default numerical verdict, 22$\times$128\,KiB, Apple M5 (32\,GB of RAM), one
+  thread. Lift is $r_{+}/r_{0}-1$. Decode is MB/s.}
+  \label{tab:flt}
+  \footnotesize
+  \begin{tabular}{@{}l r r r r r@{}}
+    \toprule
+    Configuration & Raw & $+$filter & Lift & Dec.\ raw & Dec.\ $+$filter \\
+    \midrule
+    Flash L1        & 1.503 & 2.560 & 70.3\% & 2423 & 3089 \\
+    Beam L1         & 2.031 & 2.821 & 38.9\% & 1139 & 1188 \\
+    Beam L5         & 2.547 & 2.976 & 16.8\% &  592 &  792 \\
+    zstd L5         & 1.996 & 2.884 & 44.5\% &  840 & 1716 \\
+    zstd L22        & 2.195 & 2.973 & 35.4\% &  975 & 1622 \\
+    Prism L9        & 2.514 & 3.119 & 24.1\% & 13.5 & 23.6 \\
+    Mosaic L9       & 2.934 & 3.117 &  6.2\% &  549 &  578 \\
+    Crystal L5      & 2.968 & 3.133 &  5.6\% &  649 &  649 \\
+    Crystal L9      & 2.989 & 3.143 &  5.2\% &  587 &  186 \\
+    Grating         & 2.200 & 2.613 & 18.8\% & 2463 & 1906 \\
+    Laser L5        & 2.658 & 2.996 & 12.7\% &   97 &  125 \\
+    lzma P6         & 2.611 & 3.002 & 15.0\% &   72 &  102 \\
+    bzip3, 8\,MiB   & 2.515 & 3.118 & 24.0\% & 17.5 & 21.7 \\
+    Auto L5, 5\%    & 3.012 & 3.128 &  3.9\% &  505 &  706 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar,
+      width=0.88\textwidth,
+      height=7.4cm,
+      xlabel={Filter lift on the 22-dataset set (\%)},
+      symbolic y coords={Crystal L5, Mosaic L9, Laser L5, lzma P6, Beam L5, Grating, bzip3, Prism L9, zstd L22, zstd L5, Flash L1},
+      ytick=data,
+      xmin=0, xmax=86,
+      nodes near coords,
+      every node near coord/.append style={font=\scriptsize, /pgf/number format/fixed, /pgf/number format/precision=1},
+      tick label style={font=\small},
+      label style={font=\small},
+      enlarge y limits=0.06,
+      bar width=7pt,
+    ]
+      \addplot[fill=crystal!55, draw=crystal] coordinates {
+        (5.6,Crystal L5)
+        (6.2,Mosaic L9)
+        (12.7,Laser L5)
+        (15.0,lzma P6)
+        (16.8,Beam L5)
+        (18.8,Grating)
+        (24.0,bzip3)
+        (24.1,Prism L9)
+        (35.4,zstd L22)
+        (44.5,zstd L5)
+        (70.3,Flash L1)
+      };
+    \end{axis}
+  \end{tikzpicture}
+  \caption{How much the external filter moves the ratio. Codecs that already
+  model a record sit at the bottom. Byte matchers sit at the top.}
+  \label{fig:lift}
+\end{figure}
+
+The filter is most of zstd's result and little of Crystal's. zstd level 5
+moves from 1.996 to 2.884, a 44.5\% lift, and the file is 31\% smaller
+($1-1.996/2.884$). Its decode also rises, from 840 to 1716\,MB/s, because the
+transform has already removed the structure the matcher would otherwise walk.
+Flash level 1 gains even more, 70\%, for a file 41\% smaller, and still has
+the lowest filtered ratio in the fast group (2.560, against Beam level 5 at
+2.976). Beam level 1 gains 39\%; Beam level 5, which already searches,
+gains 17\%.
+
+Crystal level 5 moves from 2.968 to 3.133, a 5.6\% lift, and the file is only
+5\% smaller. Unfiltered, it is already ahead of filtered zstd level 5
+(2.884) and level with filtered zstd level 22 (2.973). Its decoder does not
+notice the filter: 649\,MB/s either way. That is the synthetic set, where
+Crystal keeps a filter on almost no page. The ATLAS xAOD of
+Section~\ref{sec:rewrite} is the other case: a filter stays on 54\% of
+pages, and disabling it removes about two thirds of the volume reduction
+against LZMA. Crystal level 9 is the one caution.
+Its lift is the same 5\%, but decode falls from 587 to 186\,MB/s, because
+the transform hands the lattice a byte layout it no longer skips. Mosaic
+level 9 is in the same band, a 6\% lift and a decoder near 550\,MB/s.
+
+Grating is not competitive on this set. Filtered it reaches 2.613, behind
+Beam level 1, and unfiltered 2.200; the 22 datasets are not a sharp integer
+peak. Laser level 5 gains 13\% from the filter, to 2.996, and stays a binary
+coder on a numeric mix.
+
+Auto makes the same point in its winner mix. At a 5\% gain bar the filtered
+run keeps Crystal on 12 of 22 datasets, Beam on 5 and zstd on 5, ratio 3.128,
+decode 706\,MB/s. With the filter removed, zstd wins nothing: Crystal takes
+16, Beam 4, Mosaic 1 and Laser 1, the ratio falls to 3.012 and decode to
+505\,MB/s. The filter is what keeps zstd in the mix. Dropping the bar to
+zero, still with the filter, raises the ratio only to 3.176 and cuts decode
+to 119\,MB/s, because bzip3 then wins 4 of the 22 pages.
+
+\subsection{Text}
+
+The shorter text run compresses the first 8\,MiB of \texttt{enwik8}, not
+the 100\,MB file above. The
+detector keeps digit normalisation, not the word filter. Prism level 11 in
+a 128\,MiB block and bzip3 in a 64\,MiB block tie at ratio 4.300; Prism
+decodes the slice at 24.6\,MB/s, bzip3 at 12.8. Crystal level 9 is the fast
+high-ratio point in the Spectra8 family, 3.812 at 161\,MB/s. Grating, at 1.681,
+is the wrong model for prose: an order-0 integer spectrum has nothing to
+keep.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Text verdict, first 8\,MiB of \texttt{enwik8}, digit normalisation,
+  Apple M5 (32\,GB of RAM), one thread.}
+  \label{tab:textv}
+  \footnotesize
+  \begin{tabular}{@{}l r r r@{}}
+    \toprule
+    Configuration & Ratio & Encode MB/s & Decode MB/s \\
+    \midrule
+    Prism L11, 128\,MiB & 4.300 & 14.1 & 24.6 \\
+    bzip3, 64\,MiB      & 4.300 & 13.7 & 12.8 \\
+    Prism L9            & 4.168 & 20.9 & 26.9 \\
+    Crystal L11         & 3.825 &  2.1 &  1.6 \\
+    Crystal L9          & 3.812 & 10.2 & 160.8 \\
+    lzma P9e            & 3.701 &  2.3 & 84.5 \\
+    Crystal L5          & 3.644 & 18.2 & 195.6 \\
+    zstd L22            & 3.631 &  2.6 & 505.9 \\
+    Laser L5            & 3.478 &  3.2 & 105.7 \\
+    Beam ultra          & 3.433 &  1.6 & 442.3 \\
+    zstd L5             & 3.010 & 133.2 & 667.3 \\
+    Flash L1            & 2.116 & 148.9 & 710.7 \\
+    Grating             & 1.681 & 461.1 & 711.6 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Auto at a 5\% gain keeps Crystal level 5 (ratio 3.644, decode 196\,MB/s).
+Inside the race bzip3 runs at level 5 rather than in a 64\,MiB block and
+reaches 3.814: 4.7\% smaller than Crystal and about nineteen times slower
+to decode, which clears a 1\% bar and misses a 5\% bar. At 1\% and at 0\%
+the winner is therefore bzip3 and decode falls to 18\,MB/s.
+
+\subsection{Shared-library slices}
+
+\texttt{bench --verdict --binaries} takes a 1\,MiB slice from the middle of
+each of up to six distinct \texttt{.dylib} or \texttt{.so} files, from
+\texttt{SPECTRA8\_BINARIES\_DIR} or the usual library directories. On this
+machine those were \texttt{libgpdl}, \texttt{libgs}, \texttt{libgpcl6} and
+\texttt{libgxps} from Ghostscript 10.08, plus \texttt{libavcodec} 63 and
+\texttt{libx265} 217. The detector chose a 64-bit dictionary on the four
+Ghostscript slices and ARM64 branch normalisation on the other two. The
+ratios are high because those slices are repetitive once that transform
+runs. The input is a mid-file slice, not the whole-file sets of
+Table~\ref{tab:bin}, on the same Apple M5 (32\,GB of RAM).
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Binary verdict, six 1\,MiB mid-library slices, filters on,
+  Apple M5 (32\,GB of RAM), one thread.}
+  \label{tab:binv}
+  \footnotesize
+  \begin{tabular}{@{}l r r r@{}}
+    \toprule
+    Configuration & Ratio & Encode MB/s & Decode MB/s \\
+    \midrule
+    Laser L9     & 10.309 & 10.9 & 306.8 \\
+    Laser L5     & 10.298 & 16.8 & 321.8 \\
+    lzma P9e     & 10.143 & 10.0 & 267.1 \\
+    lzma P6      & 10.135 & 17.5 & 256.8 \\
+    Crystal L11  &  9.676 & 10.0 &  10.6 \\
+    Beam ultra   &  8.827 &  2.3 & 1684.6 \\
+    zstd L22     &  8.741 & 10.0 & 2285.6 \\
+    bzip3, 8\,MiB & 8.455 & 48.7 & 72.4 \\
+    Crystal L5   &  6.375 & 27.7 & 590.6 \\
+    Flash L1     &  6.260 & 499.7 & 3267.7 \\
+    Grating      &  3.641 & 139.6 & 2532.0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Laser level 5 is 1.6\% smaller than lzma preset 6 ($10.298/10.135$) and
+decodes 25\% faster (322 against 257\,MB/s). Level 9 does not move the
+ratio. Crystal level 5, at 6.375, is the wrong tool for this input; its
+level-11 mixer reaches 9.676 but decodes at 11\,MB/s. Grating at 3.641 is
+further off: a shared-library slice is not an integer column. Auto at 5\%
+keeps Laser on 4 of the 6 slices and zstd on 2, ratio 10.264, decode
+293\,MB/s. From a 4\% bar downward every slice is Laser.
+
+\subsection{Peaked integers}
+\label{sec:rawint}
+
+\texttt{bench --verdict --rawint --no-filter} compresses six 128\,KiB
+columns: Laplace int16 and int32, a core-plus-tail int32, Zipf int32, a
+categorical int16, and a sparse int64 of identifiers. The filter is off so
+that each value stays one symbol; the dictionary filter would otherwise
+remap the scalars to byte ids before any coder runs. Grating scores widths
+1, 2, 4 and 8 and keeps the cheapest.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Peaked-integer verdict, six 128\,KiB columns, no filter,
+  Apple M5 (32\,GB of RAM), one thread. This is the input Grating is built for.}
+  \label{tab:rawint}
+  \footnotesize
+  \begin{tabular}{@{}l r r r@{}}
+    \toprule
+    Configuration & Ratio & Encode MB/s & Decode MB/s \\
+    \midrule
+    Crystal L11  & 4.588 &  7.8 &    7.1 \\
+    Crystal L5   & 4.552 & 15.3 &  646.7 \\
+    Oracle L5    & 4.551 &  6.3 &  566.3 \\
+    Mosaic L5    & 4.511 &  9.4 &  643.6 \\
+    bzip3, 8\,MiB & 4.516 & 16.5 &  22.7 \\
+    Prism L9     & 4.510 &  8.9 &   29.7 \\
+    Grating      & 4.078 & 906.5 & 2978.8 \\
+    Laser L5     & 3.971 &  3.6 &  127.0 \\
+    lzma P6      & 3.936 &  4.3 &   91.3 \\
+    Beam L5      & 3.486 & 72.4 &  827.4 \\
+    zstd L22     & 3.524 &  3.4 & 1129.5 \\
+    zstd L5      & 3.123 & 165.4 &  764.0 \\
+    Flash L1     & 2.138 & 340.1 & 1605.4 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Grating is not the smallest coder even on its own set. Crystal level 5,
+with the same lattice it uses for the scientific columns, is 10\% smaller
+on disk ($1-4.078/4.552$). What Grating buys is the rate. It encodes at
+907\,MB/s, fifty-nine times Crystal level 5 (15.3\,MB/s), and decodes at
+3.0\,GB/s, 4.6 times Crystal (647\,MB/s) and 3.9 times zstd level 5
+(764\,MB/s), while compressing 31\% better than that zstd row
+($4.078/3.123$). Beam level 5 is 17\% behind on ratio and 3.6 times slower
+to decode. Auto does not race Grating, so at a 5\% bar it keeps Crystal on
+all six columns, ratio 4.552, decode 527\,MB/s. An integer column that must
+be small uses Crystal; one that must be read at memory speed uses Grating
+and pays about a tenth more bytes.
+
+\section{ROOT integration}
+\label{sec:root}
+
+RNTuple stays the container. One compressed page is one library call, and
+the file format does not change. In ROOT, \texttt{kSpectra8} is algorithm~6, so
+a compression setting of \(600\) plus the level selects it. The write path
+used for the measurements below is level~5, setting \(605\).
+
+\texttt{RNTupleCompressor::Zip} already goes through \texttt{RZip}.
+\texttt{ZipSpectra8.cxx} maps a few process-wide settings onto
+\texttt{CompressParams} and calls the C++ API. On disk the RNTuple envelope
+is followed by a 9-byte \texttt{LC} header and the payload. The payload is
+a Spectra8 frame, an \texttt{L4EF} frame, or a native zstd, xz or bzip3 frame.
+The unzip pool recognises \texttt{LC} and calls \texttt{R\_\_unzipSpectra8}; the
+inner magic selects the compressor, so a file may mix those payloads and the
+read side needs no process-wide flags.
+
+ROOT hands the library a destination no larger than the uncompressed page.
+A frame that would not fit is stored raw, or as an \texttt{L4EF} identity
+frame, including when an external codec is filtered. A single-page frame
+carries neither a seek table nor a content checksum: RNTuple already
+protects the envelope, and a content checksum would be a second serial pass.
+
+The filter id lives in the frame, so the decoder inverts the transform
+without help from ROOT. Two configurations stay clean. With ROOT's column
+encodings left on, the library filters stay off, which is today's zstd path
+and the layout Crystal's stride-1 loop is built for. With the encodings off,
+the library filters stay on and Auto races filter and codec together,
+keeping the smaller of the filtered and the raw encoding. Stacking both
+spends encode time for little further gain.
+
+The suggested startup, which is what \texttt{tree2ntuple} uses for its
+\texttt{spectra8\_*} variants, is Auto at a 1\% gain, the \texttt{root} codec
+set (zstd, Beam and Crystal), library filters on, and column encodings off:
+
+\begin{samepage}
+\begin{quote}
+\small
+\begin{verbatim}
+R__SetSpectra8Codec(kSpectra8CodecAuto);
+R__SetSpectra8AutoMinGainPct(1);
+R__SetSpectra8AutoCodecs(kSpectra8AutoCodecsRoot);
+R__SetSpectra8Filters(1);
+opts.SetEnableColumnEncoding(false);
+opts.SetCompression(EAlgorithm::kSpectra8, 5);
+\end{verbatim}
+\end{quote}
+\end{samepage}
+
+The \texttt{root} set keeps the decoders above a few hundred megabytes per
+second. Pinning Crystal is the ratio choice, pinning zstd is the
+ROOT-like fallback, and Beam at level~1 or zstd at level~5 is the skim.
+Learned profiles are opt-in; at the 1\,MiB page default a dynamic Crystal
+model is slightly smaller, so they stay off there.
+\texttt{R\_\_PrintSpectra8CompressStats} prints the winner mix after a write.
+
+\subsection{Tools}
+
+Four executables in ROOT's \texttt{main/} produce the numbers in this
+section. Their Spectra8 variants unpack ROOT's split, delta and zig-zag column
+encodings and compress plain columns with the library filters on;
+\texttt{--keep-column-encoding} recompresses the packed pages instead.
+
+\texttt{tree2ntuple} converts a TTree to one RNTuple per variant.
+\texttt{rntupleinspect} is the cheap first pass: it samples packed pages and
+reports whether the remaining bytes are a high-entropy mantissa floor or
+integer columns that still have headroom.
+
+\texttt{rntupletryzip} projects a new size without writing a file. It reads
+the on-disk descriptor, unpacks the column encodings and recompresses pages
+in memory. It loads no C++ dictionaries, so a CMSSW file whose streamer
+classes are absent still yields a projection. By default it takes the
+twenty largest columns, four pages from each spread across clusters, scales
+the result to each column's on-disk size, and leaves the other columns at
+their current size. The default candidates are native zstd, native lzma,
+Crystal, Laser and Grating at level~5. \texttt{--only-variant} narrows the
+list, \texttt{--pages 0} recodes every page of the selected columns,
+\texttt{--brute-filters} races every lossless filter of the element width
+and keeps the smallest, and \texttt{--threads} defaults to every core. The
+gg rows of Table~\ref{tab:gg} come from
+
+\begin{quote}
+\small
+\begin{verbatim}
+rntupletryzip --only-variant spectra8_crystal,spectra8_laser,spectra8_grating \
+  gg_data~zstd.ntuple
+\end{verbatim}
+\end{quote}
+
+\texttt{rntuple2rntuple} writes one RNTuple per variant after the same
+unpack. \texttt{--only-variant} selects one format, \texttt{--level} sets
+the Spectra8 level (Grating ignores it), and \texttt{--jobs} runs variants in
+separate processes so the process-wide settings stay apart. Its summary
+line reports output size over input size, the page ratio (compressed
+payload over uncompressed page bytes), the fraction of pages that kept a
+filter, and the wall time. With \texttt{--bench-only} it instead times
+\texttt{RNTupleDecompressor::Unzip} and \texttt{RNTupleReader::LoadEntry}
+on an existing file; \texttt{--bench-percent 5} limits both to the first
+5\% of compressed page bytes, in cluster order, and the first 5\% of
+entries. The full rewrites in Table~\ref{tab:rewrite} come from
+
+\begin{quote}
+\small
+\begin{verbatim}
+rntuple2rntuple --only-variant spectra8_crystal5 \
+  gg_data~zstd.ntuple mini gg_data
+\end{verbatim}
+\end{quote}
+
+\subsection{Two CMS NanoAOD files}
+
+Table~\ref{tab:cms} converts the default TTree of two CMS files with
+\texttt{tree2ntuple --no-out --jobs 1} at 1\,MiB pages, RNTuple format v2,
+the library of 13~October 2026. Auto races every codec at level~5 with a
+1\% gain bar. Gain is the file-size saving against RNTuple with native
+zstd. Page ratio is compressed page payload over uncompressed page bytes.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{CMS NanoAOD converted to RNTuple. SinglePhoton Run2016G is a
+  1.85\,GiB TTree (native zstd file 1.38\,GiB, 30\,354 pages). SingleElectron
+  2015 is an 855\,MB TTree (native zstd file 406\,MB, 5\,911 pages).
+  Gain is against that native zstd file.}
+  \label{tab:cms}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}l rr rr@{}}
+    \toprule
+    & \multicolumn{2}{c}{SinglePhoton} & \multicolumn{2}{c}{SingleElectron} \\
+    \cmidrule(lr){2-3} \cmidrule(lr){4-5}
+    Configuration & Gain & File & Gain & File \\
+    \midrule
+    native zstd        & 0\%   & 1.38\,GiB & 0\%   & 406\,MB \\
+    native lzma        & 3.3\% & 1.33\,GiB & 2.5\% & 396\,MB \\
+    Spectra8 zstd          & 1.6\% & 1.35\,GiB & 1.1\% & 402\,MB \\
+    Beam L5            & 4.2\% & 1.32\,GiB & 3.6\% & 391\,MB \\
+    Prism L5           & 6.8\% & 1.28\,GiB & 4.8\% & 387\,MB \\
+    Mosaic L5          & 12.2\%& 1.21\,GiB & 10.2\%& 365\,MB \\
+    Crystal L5         & 13.8\%& 1.19\,GiB & 12.0\%& 357\,MB \\
+    Auto L5            & 14.3\%& 1.18\,GiB & 12.0\%& 357\,MB \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Crystal and Auto take 12--14.3\% off the native zstd file; Auto is ahead
+of Crystal on SinglePhoton because it leaves the hard pages on Beam or
+zstd. Rows not in the table: Crystal with a learned profile saves 13.6\%
+and 11.6\%, Oracle 13.1\% and 11.6\%, and Spectra8 bzip3 5.4\% and 4.1\%. Page
+ratios for Auto, Crystal and the learned profile are 0.254, 0.255 and 0.256
+on SinglePhoton, and 0.251, 0.250 and 0.252 on SingleElectron. Beam and
+Spectra8 zstd stay close to today's ROOT default.
+
+In the full race Crystal takes 60\% of the SinglePhoton pages and 65\% of
+the SingleElectron pages, then Beam (24\% and 20\%) and zstd (7\% and 12\%).
+bzip3 takes 5\% of SinglePhoton; the rest is about 3\%. The \texttt{root}
+preset, which races only zstd, Beam and Crystal, keeps Crystal on 67\% of
+both files, Beam on 25\% and 20\%, and zstd on 8\% and 13\%. Its files are
+1.19\,GiB and 358\,MB, within 0.6\% of the full race, and the conversion
+runs 4--7 times faster.
+
+The filter statistics follow the model. Spectra8 zstd keeps a filter on 54.7\%
+and 54.8\% of pages, Beam on 46.3\% and 49.2\%, Prism on 26--29\%, Mosaic on
+8--9\%, Auto on 3.0\% and 3.3\%, Oracle on 2\%, and Crystal on 0.7\% and
+0.6\%. Crystal models the column itself, so the pages Auto keeps are mostly
+raw.
+
+\subsection{Reading every entry}
+
+Table~\ref{tab:load} runs \texttt{rntuple2rntuple --bench-only} on the
+SingleElectron conversions: 1\,049\,883 entries,
+\texttt{RNTupleReader::LoadEntry} over all fields, Apple M5 (32\,GB of RAM), October
+2026, one run after the other. Unzip wall time and its share come from the
+reader metrics.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Loading every SingleElectron entry. One thread, then eight
+  threads with implicit multi-threading. Unzip share is the reader metric
+  against the read wall time.}
+  \label{tab:load}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}l r r r r@{}}
+    \toprule
+    Variant & Read & Entries/s & Unzip & Share \\
+    \midrule
+    \multicolumn{5}{@{}l}{\emph{One thread}} \\
+    native zstd L5        & 9.27\,s & 113\,200 & 0.94\,s & 10\% \\
+    Crystal L5, dynamic   & 9.37\,s & 112\,100 & 1.78\,s & 19\% \\
+    Crystal L5, learned   & 9.69\,s & 108\,400 & 1.84\,s & 19\% \\
+    Crystal L9, dynamic   & 9.57\,s & 109\,700 & 1.98\,s & 21\% \\
+    Crystal L9, learned   & 9.45\,s & 111\,100 & 1.89\,s & 20\% \\
+    \midrule
+    \multicolumn{5}{@{}l}{\emph{Eight threads}} \\
+    native zstd L5        & 8.37\,s & 125\,400 & 0.18\,s &  2\% \\
+    Crystal L5, dynamic   & 7.91\,s & 132\,700 & 0.43\,s &  5\% \\
+    Crystal L5, learned   & 7.95\,s & 132\,000 & 0.42\,s &  5\% \\
+    Crystal L9, dynamic   & 7.96\,s & 131\,900 & 0.47\,s &  6\% \\
+    Crystal L9, learned   & 7.96\,s & 131\,900 & 0.44\,s &  6\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Deserialising the entries is 80--90\% of the one-thread read. Crystal
+spends about 0.9\,s more in unzip than zstd, but the read wall times differ
+by 1--4\%, inside the run-to-run spread. With eight threads the cluster is
+unzipped by parallel tasks and the Crystal files finish slightly ahead of
+zstd: the file is 12\% smaller, and the decode sits behind the
+deserialisation. Decompression is 10--20\% of a single-threaded read and
+2--6\% with implicit multi-threading.
+
+Two byte counts apply to the same file, and they are easy to mix. The pure
+page benchmark counts stored bytes (1\,437\,MB) and times
+\texttt{RNTupleDecompressor::Unzip} alone. The reader metric counts the
+in-memory layout (1\,893\,MB: a 32-bit index becomes a 64-bit offset, a bool
+bit becomes a byte) and wraps unzip together with that unpack. Crystal
+level~5 therefore reads as 1\,066\,MB/s in the reader metrics and 873\,MB/s
+in the pure benchmark; in stored bytes both sit near 810--870\,MB/s. The
+204\,MB/s of a full one-thread read is the whole deserialisation, and it is
+the smallest of the three.
+
+On this sample, about 1.44\,GB uncompressed and 1\,049\,500 events, dynamic
+Crystal at 1\,MiB pages is the smaller file: 357\,MB against 406\,MB for
+zstd level~5, a 12\% saving, with the learned profile at 359\,MB. Per-page
+lane modes make the learned file 0.4\% larger than dynamic and 3--4\% faster
+to decode (911 against 873\,MB/s of pure page decode). Encode CPU falls from
+87\,s to 42\,s, because the model search runs once per column. A page-size
+sweep on the same sample gives dynamic/learned sizes of 357/359\,MB at
+1\,MiB, 364/362\,MB at 64\,KiB and 375/366\,MB at 16\,KiB. At 16\,KiB the
+learned file is 2.4\% smaller and the encode wall time falls from 160\,s to
+32\,s, the floor set by the TTree read. With eight analysis threads,
+decompression is 5\% of the read for either variant. At the 1\,MiB default,
+dynamic Crystal is the one to keep.
+
+\subsection{Recoding gg, miniAOD and an xAOD}
+\label{sec:rewrite}
+
+Table~\ref{tab:gg} starts from an RNTuple that is already zstd at level~5:
+a \texttt{gg} sample, 542.96\,MiB on disk, whose RNTuple \texttt{mini} has
+7\,798\,424 entries and 136 columns. The payload is 559.75\,MiB from
+4.63\,GiB uncompressed, a ratio of 8.47. \texttt{rntupletryzip} recodes it
+in memory with dictionaries off, sampling four pages from each of the
+twenty columns that hold 544.13\,MiB, 97.2\% of the payload, and scaling
+to each column's on-disk size. The other 15.62\,MiB stays as stored.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{In-memory recode of the \texttt{gg} RNTuple against its zstd
+  level-5 payload. Selected is the scaled sample of the twenty columns.
+  Projected adds back the 15.62\,MiB that was not retouched. The time is
+  the recode of the sampled pages.}
+  \label{tab:gg}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}l rr rr r@{}}
+    \toprule
+    Codec & Selected & vs zstd & Projected & vs payload & Time \\
+    \midrule
+    on-disk zstd L5 & 544.13\,MiB & 0\%    & 559.75\,MiB & 0\%    & -- \\
+    Crystal         & 513.17\,MiB & $-5.7\%$ & 528.79\,MiB & $-5.5\%$ & 2.1\,s \\
+    Laser           & 544.01\,MiB & $-0.0\%$ & 559.63\,MiB & $-0.0\%$ & 10.8\,s \\
+    Grating         & 575.88\,MiB & $+5.8\%$ & 591.50\,MiB & $+5.7\%$ & 0.3\,s \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Crystal saves 5.7\% on the columns that hold 97\% of the payload. With the
+untouched remainder added back, the projected payload is 528.79\,MiB, 5.5\%
+under the zstd payload. Laser matches the zstd size. Grating is 5.8\% larger
+on the same columns and finishes the recode in 0.3\,s.
+
+Rewriting every page with
+\texttt{rntuple2rntuple --only-variant spectra8\_crystal5} confirms the
+projection. Dynamic Crystal at level~5 uses the RNTuple default page size,
+an initial 256\,B growing to at most 1\,MiB. The gg output is 513\,MiB from
+543\,MiB, file ratio 0.944, a 5.6\% saving, in 59.7\,s. Across 5\,125 pages
+the uncompressed bytes are 4\,696\,MB and the compressed page bytes
+526\,MiB, page ratio 0.112, average page 938\,KiB. Every page is a Spectra8
+frame; a filter is kept on 5 pages (0.1\%), one \texttt{dict32} and four
+\texttt{dict64}, and the other 5\,120 are stored with no transform.
+
+The same variant on a 2024 miniAOD RNTuple (\texttt{Events}), stored as
+LZMA level~4, saves 8.4\%: 5.39\,GiB from 5.88\,GiB, file ratio 0.916, page
+ratio 0.100, in 3\,631\,s. A filter stays on 6.5\% of pages, and raw never
+wins.
+
+An ATLAS xAOD RNTuple (\texttt{EventData}), stored as LZMA level~1, saves
+6.9\%: 9.04\,GiB from 9.71\,GiB, file ratio 0.931, page ratio 0.272, in
+6\,704\,s. The file has 27\,694 entries and 25\,231 columns, and the rewrite
+covers 1\,673\,133 pages of 21.4\,KiB on average. A filter is kept on
+54.1\% of those pages; among them a 64-bit dictionary (39\%), a 64-bit byte
+shuffle (31\%) and a 64-bit delta followed by a shuffle (16\%) dominate.
+Raw never wins. That rate is the exception: gg keeps a filter on 0.1\% of
+pages and the miniAOD on 6.5\%. Table~\ref{tab:rewrite} puts the three
+files side by side; the saving is one minus the file ratio printed by the
+tool.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Full rewrites to Crystal level~5. Saving is one minus output
+  size over input size.}
+  \label{tab:rewrite}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}l ll r r r r r r@{}}
+    \toprule
+    File & Original & Target & Input & Output & Saving & Page ratio & Time & Filter on \\
+    \midrule
+    gg      & zstd 5 & Crystal 5 & 543\,MiB  & 513\,MiB  & 5.6\% & 0.112 & 59.7\,s   &  0.1\% \\
+    miniAOD & LZMA 4 & Crystal 5 & 5.88\,GiB & 5.39\,GiB & 8.4\% & 0.100 & 3\,631\,s &  6.5\% \\
+    xAOD    & LZMA 1 & Crystal 5 & 9.71\,GiB & 9.04\,GiB & 6.9\% & 0.272 & 6\,704\,s & 54.1\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+On that xAOD, disabling the filter removes about two thirds of the
+volume reduction against LZMA.
+
+Table~\ref{tab:unzip} is the pure page unzip from
+\texttt{rntuple2rntuple --bench-only}: uncompressed bytes divided by the
+timed \texttt{RNTupleDecompressor::Unzip} pass. The gg and miniAOD rows
+cover every page; the xAOD rows cover the first 10\% of compressed page
+bytes. Crystal level~5 unzips the xAOD prefix six times faster than the
+LZMA level-1 original (654 against 106\,MB/s) and the miniAOD 2.6 times
+faster than its LZMA level-4 original (652 against 251\,MB/s). On the
+gg file the zstd level-5 original remains the faster unzip, 8.9\,GB/s
+against Crystal's 1.6\,GB/s.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Pure page unzip, uncompressed bytes per second. The gg and
+  miniAOD rows cover every page. The xAOD rows are a prefix of the file;
+  the comparison is the rate.}
+  \label{tab:unzip}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{@{}ll r r r r@{}}
+    \toprule
+    File & Codec & Uncomp. & Pages & Pass & MB/s \\
+    \midrule
+    gg   & zstd 5    & 4\,696.1\,MB & 5\,125   & 0.525\,s & 8\,948.9 \\
+    gg   & Crystal 5 & 4\,696.1\,MB & 5\,125   & 2.979\,s & 1\,576.3 \\
+    miniAOD & LZMA 4    & 55\,344.3\,MB & 370\,084 & 220.33\,s & 251.2 \\
+    miniAOD & Crystal 5 & 55\,344.3\,MB & 370\,084 & 84.87\,s & 652.1 \\
+    xAOD & LZMA 1    & 3\,470.6\,MB & 184\,106 & 32.75\,s & 106.0 \\
+    xAOD & Crystal 5 & 3\,470.1\,MB & 184\,102 & 5.307\,s & 653.9 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+On gg the benchmark also loads every entry (Table~\ref{tab:ggload}). On one
+thread the zstd file loads in 5.5\,s and the Crystal file in 7.3\,s. On ten
+threads the order reverses: Crystal completes the read in 5.0\,s, compared
+with 5.6\,s for zstd, as decompression moves off the critical path and the
+smaller file becomes advantageous. The reader's one-thread unzip
+rate, 1\,574.9\,MB/s, matches the pure page rate.
+
+\begin{table}[!htbp]
+  \centering
+  \caption{Loading every entry of the gg RNTuple, 7\,798\,424 entries.
+  MB/s is the reader byte count over the read wall time. Decomp is that
+  byte count over the unzip time inside the reader.}
+  \label{tab:ggload}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}l r r r r r r r r@{}}
+    \toprule
+    & \multicolumn{4}{c}{One thread} & \multicolumn{4}{c}{Ten threads} \\
+    \cmidrule(lr){2-5} \cmidrule(lr){6-9}
+    Codec & Read & MB/s & Entries/s & Decomp & Read & MB/s & Entries/s & Decomp \\
+    \midrule
+    zstd 5    & 5.479\,s & 865.4 & 1\,423\,287 & 3\,614.2
+              & 5.647\,s & 839.7 & 1\,380\,929 & 10\,531.5 \\
+    Crystal 5 & 7.251\,s & 653.9 & 1\,075\,486 & 1\,574.9
+              & 4.985\,s & 951.1 & 1\,564\,269 &  6\,545.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Summary}
+
+While the other codecs build on established compression algorithms, Crystal
+introduces a novel lattice-based approach. The results presented here
+suggest a promising trade-off between compression efficiency and
+decompression performance, particularly for columnar data. However, given
+the rapid pace of development in compression technologies, these findings
+should be regarded as a snapshot of the current state of the art. Newer
+algorithms and techniques, not yet available or considered in this
+comparison, may already offer further improvements or supersede some of the
+results presented here. OpenZL is now one of the optional comparison
+frames, beside zstd, xz and bzip3. The tables above predate that link.
+
+Future advances may emerge both from the continued development of \spectra{}
+and from improvements to established compression frameworks, potentially
+changing the relative performance and suitability of the approaches
+evaluated here.
+
+\section*{Declaration of AI-assisted research and development}
+
+Generative AI tools were used throughout the research and development
+process as interactive collaborators in the exploration, implementation,
+refinement and optimisation of the proposed compression method. That
+collaborative development was enabled using Cursor AI.
+
+Four frontier AI model families were used, with distinct roles:
+
+\begin{itemize}
+  \item \textbf{xAI Grok 4.6 and 4.7:} interactive code development,
+        algorithmic refinement, debugging and performance optimisation.
+  \item \textbf{Anthropic Claude Fabel 5.1:} code generation,
+        implementation refinement and optimisation.
+  \item \textbf{Google Gemini 3.8 and 4.0:} code development,
+        algorithmic experimentation and performance optimisation.
+  \item \textbf{OpenAI ChatGPT:} topical discussions, conceptual
+        exploration, technical reasoning and examination of related ideas.
+\end{itemize}
+
+The codebase and algorithms evolved iteratively through interactions with
+these models. AI-generated suggestions, alternative implementations and
+optimisation strategies were incorporated into an ongoing process of
+experimentation, evaluation and refinement.
+
+The proposed compression method builds upon concepts established in
+earlier research and introduces a novel integration of these ideas. The
+author directed the overall research process, selected and evaluated the
+algorithmic approaches, and assumes responsibility for the resulting
+architecture, implementation, experimental findings and originality
+claims.
+
+The use of generative AI is disclosed in the interest of scientific
+transparency and reproducibility. The AI systems are acknowledged as
+development and research assistance tools rather than as authors of this
+work.
+
+\begin{thebibliography}{9}
+\bibitem{ziv1977}
+J.~Ziv and A.~Lempel.
+\newblock A universal algorithm for sequential data compression.
+\newblock \emph{IEEE Trans.\ Inf.\ Theory}, 23(3):337--343, 1977.
+
+\bibitem{bwt1994}
+M.~Burrows and D.~J.~Wheeler.
+\newblock A block-sorting lossless data compression algorithm.
+\newblock Technical report 124, Digital Equipment Corporation Systems Research Center, 1994.
+
+\bibitem{rissanen1978}
+J.~Rissanen.
+\newblock Modeling by shortest data description.
+\newblock \emph{Automatica}, 14(5):465--471, 1978.
+
+\bibitem{duda2009}
+J.~Duda.
+\newblock Asymmetric numeral systems.
+\newblock \emph{arXiv:0902.0271}, 2009.
+
+\bibitem{zstd}
+Y.~Collet and contributors.
+\newblock Zstandard compression format.
+\newblock \url{https://github.com/facebook/zstd}.
+
+\bibitem{openzl}
+Meta Platforms and contributors.
+\newblock OpenZL, a graph compressor for typed data.
+\newblock \url{https://github.com/facebook/openzl}.
+
+\bibitem{lzma}
+I.~Pavlov.
+\newblock LZMA SDK.
+\newblock \url{https://www.7-zip.org/sdk.html}.
+
+\bibitem{mahoney}
+M.~Mahoney.
+\newblock Adaptive weighing of context models for lossless data compression.
+\newblock Technical report, Florida Institute of Technology, 2005.
+
+\bibitem{enwik}
+M.~Mahoney.
+\newblock Large text compression benchmark, and the \texttt{enwik8} corpus.
+\newblock \url{https://www.mattmahoney.net/dc/textdata.html}.
+
+\bibitem{alp2023}
+A.~Afroozeh, L.~X.~Kuffo and P.~Boncz.
+\newblock ALP: Adaptive lossless floating-point compression.
+\newblock \emph{Proc.\ VLDB Endow.}, 16(9):2318--2331, 2023.
+
+\bibitem{lettrich2021}
+M.~Lettrich, for the ALICE collaboration.
+\newblock Fast entropy coding for ALICE Run~3.
+\newblock \emph{PoS} ICHEP2020 (2021) 913,
+\newblock \url{https://arxiv.org/abs/2102.09649}.
+\end{thebibliography}
+
+\end{document}

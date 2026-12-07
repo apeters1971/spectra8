@@ -69,8 +69,9 @@ void build_crystal_block(const u8* src, usize n, int level,
                         std::vector<u8>& payload, u32 profile = 0,
                         bool gpu_compatible = false);
 
-// Record stride S in 1..16 (MDL over per-lane order-0 entropies).
-int detect_stride(const u8* src, usize n);
+// Record stride S (MDL over per-lane order-0 entropies): one of 1..8, 12,
+// 16, or with `all` any of 1..16 (the Crystal block encoder).
+int detect_stride(const u8* src, usize n, bool all = false);
 
 // `use_gpu`: run static-lattice and profile blocks on Metal, CUDA, or HIP
 // when a device is present. BWT and context-mixing payloads stay on the CPU.
@@ -80,10 +81,25 @@ Status decode_crystal_block(const u8* data, usize len, u8* dst, usize n, bool us
 
 // Static lattice coder (fast decode), see crystal_static.cpp. Appends the
 // payload body after the (ver, kind) prefix; the decoder gets the body.
+// `proto` (kCrystalProto* bits, measurement only): writes the version 2
+// prototype body, which only decode_crystal_static_v2 reads.
 void build_crystal_static(const u8* src, usize n, int level, int stride,
-                         std::vector<u8>& payload);
+                         std::vector<u8>& payload, unsigned proto = 0);
 Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool use_gpu = false,
                             spectra8::CrystalDecodePlan* plan = nullptr);
+
+// Version 2 lattice body, a prototype for measuring two format changes.
+// Encoder and decoder take part only with SPECTRA8_CRYSTAL_PROTO set to a
+// sum of the bits; without it no version 2 payload is written or read.
+//   kCrystalProtoStride: record strides 17..32 (version 1: up to 16);
+//   kCrystalProtoFeat: two context features on the next lower byte of the
+//     element, its carry and its difference against the record before.
+// A block is version 2 only when that body is smaller than the block's
+// version 1 payload. The decoder is a reference loop (not for timing), and
+// the GPU path, the decode plan and the profiles stay version 1.
+constexpr unsigned kCrystalProtoStride = 1, kCrystalProtoFeat = 2;
+unsigned crystal_proto_flags();
+Status decode_crystal_static_v2(const u8* data, usize len, u8* dst, usize n);
 
 // Pre-trained static probability profiles for Crystal (zero header overhead, >1 GB/s decode).
 // Returns false, leaving `payload` untouched, when the profile is unknown or

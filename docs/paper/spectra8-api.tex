@@ -1,0 +1,942 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\setlength{\emergencystretch}{1.5em}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  frame=single,
+  framerule=0.3pt,
+  xleftmargin=0.5em,
+  framexleftmargin=0.5em,
+  aboveskip=0.8em,
+  belowskip=0.6em
+}
+\lstdefinestyle{cpp}{language=C++, morekeywords={span,byte,nodiscard}}
+
+\newcommand{\spectra}{\texttt{spectra8}}
+\makeatletter
+\newcommand{\api@us}{\char`\_\allowbreak}
+\newcommand{\api}[1]{\texttt{\let\_\api@us#1}}
+\makeatother
+
+\title{\vspace{-1.2em}%
+  Using the \spectra{} C++ API}
+\author{Andreas Joachim Peters\\[0.3em]
+  \normalsize CERN}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This note is the programmer's guide to \spectra{}~2.0.0. It shows how to compress
+and decompress a buffer from C++20, what each field of \api{CompressParams}
+does, and which combinations the library accepts. The companion note
+\texttt{spectra8.pdf} describes the codecs themselves. The header is
+\api{<spectra8/spectra8.hpp>}; every call returns a \api{Result} and does
+not throw.
+\end{abstract}
+
+\section{Linking}
+
+The library is C++20. A typical call site needs the shared or static library
+and nothing else for the built-in codecs. zstd, OpenZL, xz and bzip3 are
+optional link-time backends: \api{codec\_available} reports whether the
+running build can use them. OpenZL is a comparison codec. Auto does not
+race it. The design note describes the graph.
+
+\begin{lstlisting}[style=cpp]
+#include <spectra8/spectra8.hpp>
+#include <span>
+#include <vector>
+
+// link: -lspectra8
+\end{lstlisting}
+
+\api{spectra8::version()} returns the library version, currently
+\texttt{"2.0.0"}. A C ABI with the same codecs lives in
+\api{<spectra8/spectra8\_c.h>} and is summarised in
+Section~\ref{sec:cabi}. GPU page delivery, which decompresses on the CPU and
+copies to a device, is \api{<spectra8/page\_service.hpp>}
+(Section~\ref{sec:pump}). The Crystal lattice step for a CUDA or HIP kernel
+is \api{<spectra8/crystal\_decode.hpp>} (Section~\ref{sec:crystalgpu}).
+
+\section{Errors}
+
+The API has no exceptions. A call returns \api{Result<T>}, which is true when
+\api{status} is \api{Status::Ok}. On success \api{value} is the byte count
+written, or the payload the function exists to return.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{10.5cm}@{}}
+  \toprule
+  \api{Status} & When \\
+  \midrule
+  \api{Ok} & The call finished. \\
+  \api{BufferTooSmall} & \api{dst} cannot hold the output. \\
+  \api{BadMagic} & The input is not an LHC4, L4EF, zstd, OpenZL, bzip3 or xz frame. \\
+  \api{UnsupportedVersion} & The frame version is newer than this library, or the
+    frame is zstd, OpenZL, bzip3 or xz and that decoder is not linked. \\
+  \api{CorruptInput} & The frame is truncated or malformed. \\
+  \api{ChecksumMismatch} & A content checksum was present and did not match. \\
+  \api{InvalidArgument} & A codec is unavailable, or an option does not apply to it. \\
+  \api{InternalError} & The library failed while producing a frame. \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\api{status\_message(status)} is a short string for logs. Check \api{ok()}
+before reading \api{value}.
+
+\section{Compress and decompress a buffer}
+\label{sec:basic}
+
+The one-argument overload compresses with \api{Codec::Beam} at the given
+level. The default level is \api{kDefaultLevel} (6). The destination must be
+at least \api{compress\_bound(src.size())} bytes; a tighter bound is
+\api{compress\_bound(n, codec)}, which returns 0 when that codec is not in
+this build. On success, resize the buffer to \api{r.value}.
+
+\begin{lstlisting}[style=cpp]
+using namespace spectra8;
+
+std::vector<std::byte> comp(compress_bound(src.size()));
+auto r = compress(src, comp, /*level=*/6);
+if (!r) { /* r.status */ return; }
+comp.resize(r.value);
+\end{lstlisting}
+
+A Spectra8 frame produced by this library records its content size.
+\api{get\_frame\_content\_size} reads that size without decoding. It also
+accepts zstd, OpenZL, bzip3 and xz frames when the size is recoverable, and returns
+\api{std::nullopt} otherwise.
+
+\begin{lstlisting}[style=cpp]
+auto n = get_frame_content_size(comp);
+if (!n) return;
+std::vector<std::byte> out(*n);
+auto d = decompress(comp, out);
+if (!d || d.value != *n) return;
+\end{lstlisting}
+
+\api{decompress} sniffs the magic and dispatches to the Spectra8 decoder or to
+the linked zstd, OpenZL, bzip3 or xz decoder. Pass \api{DecompressParams} to decode
+Spectra8 blocks on more than one thread. \api{threads <= 0} uses the hardware
+concurrency. External frames stay single-threaded. A frame that is only
+stored or memset blocks stays single-threaded as well: it is a copy, and a
+thread pool would only add overhead.
+
+\begin{lstlisting}[style=cpp]
+DecompressParams d;
+d.threads = 0; // all cores
+auto r = decompress(comp, out, d);
+\end{lstlisting}
+
+Output bytes do not depend on the thread count. The same input, parameters
+and library version produce the same frame.
+
+\api{DecompressParams} has one more field, \api{gpu}, default false. It sends
+Crystal lattice blocks through a GPU and is described in
+Section~\ref{sec:crystalgpu}.
+
+\section{Choosing a codec}
+
+Set \api{CompressParams::codec}. The default is \api{Codec::Beam}.
+\api{Codec::Lz} is a synonym for Beam and \api{Codec::Bwt} is a synonym for
+Prism. Call \api{codec\_available} before requesting zstd, OpenZL, lzma or bzip3.
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}llp{7.4cm}@{}}
+  \toprule
+  Enumerator & Value & What \api{compress} emits \\
+  \midrule
+  \api{Beam}, \api{Lz} & 0 & Spectra8, LZ77. Default. \\
+  \api{Prism}, \api{Bwt} & 1 & Spectra8, block sorting. \\
+  \api{Zstd} & 2 & A native zstd frame, if linked. \\
+  \api{Bzip3} & 3 & A libbzip3 frame, if linked. \\
+  \api{Lzma} & 4 & A native xz frame, if linked. \\
+  \api{Auto} & 5 & Whichever raced codec wins (Section~\ref{sec:auto}). \\
+  \api{Mosaic} & 6 & Spectra8, per-tile race. \\
+  \api{Oracle} & 7 & Spectra8, learned-context demo. Auto does not race it. \\
+  \api{Crystal} & 8 & Spectra8, static lattice or context mixing. \\
+  \api{Flash} & 9 & Spectra8, byte-aligned LZ. \\
+  \api{Laser} & 10 & Spectra8, executable / binary coder. \\
+  \api{Grating} & 11 & Spectra8, order-0 integer rANS. No level search. \\
+  \api{OpenZl} & 12 & A native OpenZL frame, if linked. Auto does not race it. \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Crystal;
+p.level = 5;
+p.filters = true;
+auto r = compress(src, comp, p);
+\end{lstlisting}
+
+Two overrides cut across the codec field. Level~0 selects Flash, whatever
+\api{codec} says. A Crystal profile on the call, or a thread profile other
+than \api{Profile::None} (Section~\ref{sec:profile}), selects the Crystal
+profile coder, except when the codec is Flash or Laser.
+
+\api{Codec::Grating} is for a column of little-endian integers of 1, 2, 4 or
+8 bytes. The encoder keeps a spectrum of the values that earn a frequency
+slot and stores the tail behind one escape symbol. The level does not change
+the model. Its default block is 1\,MiB.
+
+\section{Levels and block size}
+
+\api{level} is an integer from \api{kMinLevel} (0) to \api{kMaxLevel} (11).
+Values outside that range are clamped. Level 0 selects Flash for every
+codec, in 256\,KiB blocks. From 1 to 11 the knob changes the encoder's
+search, and often the default block size. Through level 9 the Flash, Beam
+and Crystal static decoders do not change. zstd, OpenZL and lzma keep
+their own level scales. OpenZL accepts 1--22; a request below 1 is raised
+to 1. Crystal's stride search covers every width from 1 to 16, and levels
+1--3 may code a byte relative to the same lane one record back. The design
+note gives the sizes. For bzip3, \api{block\_log} is the block size.
+
+\begin{center}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}l *{6}{Y}@{}}
+  \toprule
+  Codec & 1--2 & 3--4 & 5--8 & 9 & 10 & 11 \\
+  \midrule
+  Flash &
+    Raw tokens. &
+    Raw tokens. &
+    Optional Huffman and repeat offsets. &
+    Same. &
+    Same. &
+    Same. 256\,KiB. \\
+  Beam &
+    Single-probe hash. 256\,KiB. &
+    Double hash, then chains. 1\,MiB. &
+    Lazy chains. 1\,MiB. &
+    Deepest lazy parse. 2\,MiB. &
+    One optimal-parse pass. 4\,MiB. &
+    Second optimal pass. 4\,MiB. \\
+  Prism &
+    Entropy, no LZP. 1\,MiB. &
+    2\,MiB blocks. &
+    LZP; order-1 mixer from 7. 2\,MiB. &
+    Full mixer trial. 4\,MiB. &
+    Same family. 4\,MiB. &
+    128\,MiB. CLI text default, with the word filter. \\
+  Crystal &
+    Two features, 16 groups. 2\,MiB. &
+    Pairs, trend, 32 groups from 4. 2\,MiB. &
+    Every pair, 64 groups from 7. 2\,MiB. &
+    Full static search. 4\,MiB. &
+    Context mixer. 1\,MiB. &
+    Widest mixer. 1\,MiB. \\
+  Laser &
+    Fast parser. 2\,MiB. &
+    Optimal parser. 2\,MiB. &
+    Optimal parser. 2\,MiB. &
+    Optimal parser. 4\,MiB. &
+    Same. 4\,MiB. &
+    Same. 4\,MiB. \\
+  Mosaic, Oracle &
+    32\,KiB tiles. Oracle: 8 clusters. &
+    256\,KiB tiles at 4. &
+    1\,MiB tiles. Oracle: 16 clusters. &
+    Deeper search inside the tile. &
+    Same. &
+    Same. \\
+  Grating &
+    \multicolumn{6}{>{\raggedright\arraybackslash}p{0.82\textwidth}@{}}{%
+      Unchanged. The integer width and the 4- or 8-way interleave come from
+      the page. Default block 1\,MiB.} \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+
+\api{block\_log} is the base-2 size of one uncompressed block. Values run
+from 12 (\api{kMinBlockLog}, 4\,KiB) to 28 (\api{kMaxBlockLog}, 256\,MiB); a
+value outside that range is clamped to it.
+Zero, the default, lets the library pick a size from the codec and the level:
+Beam grows from 256\,KiB to 4\,MiB, Prism from 1\,MiB to 128\,MiB at level 11,
+Crystal is 2\,MiB through level 8, 4\,MiB at level 9 and 1\,MiB at levels
+10--11, Laser is 2\,MiB through level 8 and 4\,MiB from level 9, Flash is
+256\,KiB, Grating is 1\,MiB. An input that already fits in one block is a
+single block either way.
+
+For \api{Codec::Bzip3}, \api{block\_log} is the bzip3 block size (0 keeps
+bzip3's own default, about 1\,MiB). zstd and lzma reject a non-zero
+\api{block\_log} with \api{InvalidArgument}.
+
+\section{\texttt{CompressParams}}
+\label{sec:params}
+
+Default-constructed parameters are Beam, level 6, one thread, no filters, no
+checksums, no seek table, no GPU.
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l l Y@{}}
+  \toprule
+  Field & Default & Effect \\
+  \midrule
+  \api{codec} & Beam & Section above. \\
+  \api{level} & 6 & Clamped to 0--11. \\
+  \api{block\_log} & 0 & 0 picks a default; else 12--28. \\
+  \api{threads} & 1 & $\le 0$ uses all cores. Spectra8 encode pool, and the Auto race pool. \\
+  \api{auto\_min\_gain\_pct} & 1 & Auto only. See Section~\ref{sec:auto}. \\
+  \api{auto\_max\_level} & false & Auto races each codec at its highest effort. \\
+  \api{auto\_codecs} & \api{kAutoCodecsAll} & Which codecs Auto may try. \\
+  \api{seek\_table} & false & Spectra8 trailer for \api{decompress\_block}. \\
+  \api{block\_checksums} & false & A checksum on each Spectra8 block. \\
+  \api{content\_checksum} & false & A checksum of the whole frame, checked on decode. \\
+  \api{filters} & false & Byte-filter detection (Section~\ref{sec:filters}). \\
+  \api{filter\_fallback} & true & Also encode the unfiltered block and keep the smaller. \\
+  \api{filter\_rle} & true & Try a byte-RLE stage after a filter (Beam and Prism). \\
+  \api{filter\_dict} & true & Allow \api{dict16/32/64} during detection. \\
+  \api{filter\_mask} & \api{kFiltersAll} & Which filters detection may nominate. \\
+  \api{filter\_sample\_full} & false & Score the whole block; default is 16\,KiB from the middle. \\
+  \api{gpu} & false & Beam match finding on Metal, when \api{gpu\_available()} is true. \\
+  \api{context\_oracle} & false & Context-cost prices in Beam's optimal parse and in Crystal's deep search. \\
+  \api{profile} & \api{None} & Crystal static profile (Section~\ref{sec:profile}). \\
+  \api{profile\_id} & 0 & Used when \api{profile} is not \api{None}. 0 means ``the enumerator value''. \\
+  \api{crystal\_gpu} & false & Crystal only: lattice or stored blocks, nothing else (Section~\ref{sec:crystalgpu}). \\
+  \api{openzl\_model\_id} & 0 & OpenZL only. 0 is the generic serial graph. Any other id is a registered compressor (Section~\ref{sec:openzl}). \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Options the codec will not take}
+
+A wrong combination returns \api{InvalidArgument} and writes nothing.
+
+\begin{itemize}
+  \item zstd, OpenZL and lzma reject a seek table, either checksum, \api{gpu},
+        \api{threads} other than 1, and a non-zero \api{block\_log}.
+        OpenZL also rejects \api{filters} together with a non-zero
+        \api{openzl\_model\_id}: the registered compressor is the whole graph.
+  \item bzip3 rejects a seek table, either checksum, \api{gpu}, and
+        \api{threads} other than 1. \api{block\_log} is its block size and is
+        accepted.
+  \item Auto rejects a seek table, either checksum, and \api{gpu}.
+        \api{threads} sizes the pool that races the candidates.
+  \item \api{gpu} is a Beam match finder. It is not used for Prism, Mosaic,
+        Oracle, Crystal, Flash, Laser or Grating. When no Metal device is
+        present, \api{gpu\_available()} is false and the flag is ignored on
+        the CPU path rather than failing the call.
+  \item \api{crystal\_gpu} applies when the call ends on the Crystal coder:
+        \api{Codec::Crystal}, or a profile that redirects there. Every other
+        codec ignores it, and it is never an error.
+\end{itemize}
+
+\api{filters} is accepted on zstd, OpenZL, lzma and bzip3. The native payload is then
+wrapped in an L4EF frame, which \api{decompress} still sniffs. With
+\api{filter\_fallback} left at its default, the library also compresses the
+raw bytes and keeps the smaller result, so a filter cannot grow the frame.
+Setting \api{filter\_fallback} to false encodes only the detected transform
+and is the faster choice when the column type is already known to benefit.
+
+\api{content\_checksum} verifies the whole output on decode, which is a second
+serial pass. Leave it off on a path that should run at copy speed on
+incompressible input. \api{block\_checksums} can be checked per block and in
+parallel. \api{seek\_table} appends per-block sizes so a reader can jump to
+block $i$ without scanning the frame.
+
+\subsection{Threads}
+
+Blocks do not share matches, so \api{threads} does not change the ratio or
+the bytes. Use 1 when encoding a single small page: the pool costs more than
+it returns. Use 0 for a multi-block file. Decode is single-threaded unless
+\api{DecompressParams::threads} says otherwise.
+
+\section{Filters}
+\label{sec:filters}
+
+With \api{filters} set, each block is scored and may be rewritten by one
+reversible transform before the codec. The filter id is stored in the frame,
+so the decoder does not need to be told which one was used. Detection keeps a
+transform only when the filtered encoding is smaller than the alternative
+allowed by \api{filter\_fallback}.
+
+\api{filter\_mask} is a bit per \api{FilterId}: \api{filter\_bit(id)} and
+\api{kFiltersAll}. The width presets are the right mask when the caller knows
+the column type.
+
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+  \toprule
+  Mask & Transforms left in the search \\
+  \midrule
+  \api{kFilters16} & 16-bit shuffle, delta, zig-zag delta, dictionary, frame-of-reference \\
+  \api{kFilters32} & The 32-bit family, including bitshuffle, dictionary, ALP, XOR and lag-2 \\
+  \api{kFilters64} & The 64-bit family, same idea \\
+  one bit & That transform, compared only with no filter \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Beam;
+p.level = 5;
+p.filters = true;
+p.filter_mask = kFilters32; // a float or int32 column
+p.filter_dict = true;       // dict32 stays eligible
+\end{lstlisting}
+
+The ids below are the values stored on the wire. Names are \api{FilterId}.
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}rl@{\hspace{1.6em}}rl@{}}
+  \toprule
+  Id & Name & Id & Name \\
+  \midrule
+  0 & \api{None} & 21--23 & \api{For16/32/64} \\
+  1--3 & \api{Shuffle16/32/64} & 24--25 & \api{Alp32/64} \\
+  4--6 & \api{Delta16/32/64} & 26--27 & \api{XorShuffle32/64} \\
+  7--9 & \api{ZigzagDelta16/32/64} & 28--30 & second-order delta shuffles \\
+  10--11 & delta or zig-zag, then shuffle32 & 31 & \api{BcjX86} \\
+  12, 18--19 & bitshuffle, and delta then bitshuffle32 & 32--34 & \api{DigitNorm}, \api{WordNorm}, \api{Base64} \\
+  13--14, 20 & \api{Dict32/64/16} & 35--36 & \api{BitRound32/64} \\
+  15--17 & delta64 or zig-zag, then shuffle & 37--39 & lag-2 shuffles \\
+  & & 40 & \api{BcjArm64} \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\api{BitRound32} and \api{BitRound64} zero trailing mantissa bits and do not
+round-trip those bits. Detection skips them when \api{filter\_mask} is
+\api{kFiltersAll}, so the default mask stays lossless. They run only when the
+mask names them and is not the all-bits mask. \api{kFilters32} and
+\api{kFilters64} do not contain those ids.
+
+\api{BcjX86} and \api{BcjArm64} are chosen when the block is recognised as
+machine code, not by the entropy sample. \api{filter\_dict} gates the three
+dictionary ids on top of the mask. \api{filter\_sample\_full} scores the
+whole block instead of the 16\,KiB middle sample; use it for a page whose
+statistics change from one end to the other.
+
+\section{Auto}
+\label{sec:auto}
+
+\api{Codec::Auto} compresses with each allowed codec and keeps one frame.
+Candidates are considered from the fastest nominal decoder to the slowest.
+A slower decoder replaces the current winner when its output is smaller by
+\api{auto\_min\_gain\_pct} percent for each doubling of nominal decode time.
+The default is 1. Zero keeps the smallest output. A codec that is not slower
+than the current winner only has to be smaller; a tie keeps the faster one.
+
+Nominal speeds used only for that comparison, in MB/s, are zstd 2000, Beam
+700, Crystal 300 (8 at levels 10--11, where Crystal is the context mixer),
+Mosaic 280, Laser 180, Prism 140, lzma 70, bzip3 16. Oracle is never raced.
+A codec missing from the build is skipped. An empty mask, or a mask whose
+every codec is unavailable, returns \api{InvalidArgument}.
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Auto;
+p.level = 5;
+p.auto_min_gain_pct = 1;
+p.auto_codecs = kAutoCodecsRoot; // zstd | beam | crystal
+p.filters = true;
+p.threads = 0; // width of the race, not of one codec
+\end{lstlisting}
+
+The full race is \api{kAutoCodecsAll}: zstd, Beam, Crystal, Mosaic,
+Prism, Laser, lzma and bzip3. OpenZL is not in it. The RNTuple set is \api{kAutoCodecsRoot},
+the three decoders that stay fast. Any other subset is a combination of
+\api{codec\_bit}:
+
+\begin{lstlisting}[style=cpp]
+p.auto_codecs = codec_bit(Codec::Beam) | codec_bit(Codec::Crystal);
+\end{lstlisting}
+
+\api{auto\_max\_level} ignores \api{level} and races Beam, Prism, Mosaic and
+Crystal at 11, zstd at its maximum level, lzma at 9, and bzip3 at block-log
+28. Encode time goes up with the race. On input recognised as an executable,
+the race narrows to zstd, Laser and lzma, provided Laser or lzma is still in
+the mask.
+
+After a batch of Auto calls, the winner histogram is in
+\api{get\_compress\_stats()} (Section~\ref{sec:stats}).
+
+\section{Crystal profiles}
+\label{sec:profile}
+
+A profile is a lattice model fitted once and reused on later pages. The page
+then carries a profile id instead of a fresh frequency table.
+\api{Profile::None} is the default: Crystal searches a model per page.
+
+\begin{center}
+\small
+\begin{tabular}{@{}cll@{}}
+  \toprule
+  Id & Enumerator & Column it is built for \\
+  \midrule
+  0 & \api{None} & Per-page search. \\
+  1 & \api{FloatKinematics} & 32-bit floats ($p_T$, $\eta$, $\phi$, mass, energy). \\
+  2 & \api{PoissonCounts} & Small counts and jagged offsets. \\
+  3 & \api{IntMonotonic} & Event numbers, timestamps, entry ids. \\
+  4 & \api{Text} & Bytes, with eight character classes. \\
+  $\ge 5$ & \api{Custom} & A model you train and register. \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Crystal;
+p.profile = Profile::FloatKinematics;
+// profile_id 0 means "use the enumerator", here 1
+auto r = compress(page, dst, p);
+\end{lstlisting}
+
+The same redirect applies to Beam, Prism, Mosaic, Oracle and Grating once a
+profile is set: the profile is a property of the column, not of the codec
+field. Flash and Laser stay themselves. To make every unmarked call on a
+worker thread use one profile, which is the ROOT integration hook.
+In ROOT that hook is \texttt{R\_\_SetSpectra8CallProfile}, declared in
+\texttt{ZipSpectra8.h}:
+
+\begin{lstlisting}[style=cpp]
+set_thread_profile(Profile::PoissonCounts);
+// later, on this thread, compress() without a profile field
+// still emits Crystal profile blocks
+Profile cur = get_thread_profile();
+\end{lstlisting}
+
+\api{CompressParams::profile} wins over the thread profile when it is not
+\api{None}. \api{profile\_id}, when non-zero, selects the registered model
+instead of the enumerator's own id. Ids 1--4 are compiled into the library.
+Ids of 5 and above exist only after \api{register\_profile\_model} or
+\api{train\_and\_register\_profile} on this process. A frame that names an
+id the decoder has not registered fails with \api{CorruptInput}. Ship the
+bytes from \api{export\_profile\_model} and register them in the reader
+before decoding.
+
+\begin{lstlisting}[style=cpp]
+// stride is the element width in bytes; level selects the trainer's search
+bool ok = train_and_register_profile(/*id=*/5, sample, /*stride=*/4, /*level=*/5);
+
+// the model is a std::vector<std::uint8_t>; empty means training failed
+auto model = train_profile_model(sample, /*stride=*/4, /*level=*/5);
+ok = register_profile_model(5, std::as_bytes(std::span(model)));
+auto exported = export_profile_model(5);
+
+CompressParams p;
+p.profile = Profile::Custom;
+p.profile_id = 5;
+\end{lstlisting}
+
+For widths 2, 4 and 8 the trainer also tries a delta and a zig-zag delta and
+keeps one when the sample is smaller that way, or when the sample drifts
+(offsets, timestamps) and the transform is within 2\% on the sample. The
+transform is part of the exported model. The first element of each page is
+stored raw, because a delta has no predecessor at the page boundary.
+
+If a page would be more than about 3\% larger under the profile than under a
+fresh model, that page is written as an ordinary dynamic Crystal block. The
+frame can therefore mix profile blocks and dynamic blocks. Constant lanes and
+lanes the profile cannot code are skipped by the entropy coder and stored
+beside it. The round trip stays exact.
+
+Training level defaults to 5. Decode does not repeat the search.
+
+\section{OpenZL}
+\label{sec:openzl}
+
+\api{Codec::OpenZl} writes a native OpenZL frame when the library was
+linked. Level 0 is raised to 1. The accepted range is 1--22. A zero
+\api{openzl\_model\_id} selects the generic serial graph, OpenZL's
+level-selected LZ coder for one byte buffer. Decompression sniffs the
+frame and does not need the graph that wrote it.
+
+A non-zero id selects a compressor registered in this process. Training
+produces that compressor the way a Crystal profile is trained. The sample
+is one numeric column and \api{width} is the element size in bytes, one of
+1, 2, 4 or 8. The call runs \texttt{zli train} on that column
+(\texttt{i8}, \texttt{le-i16}, \texttt{le-i32} or \texttt{le-i64}) and
+returns the serialized compressor. \texttt{zli} is taken from
+\texttt{SPECTRA8\_ZLI} or from \texttt{PATH}. An empty vector means the
+trainer is missing or the sample was rejected. Registering bytes that
+\api{zli} already wrote does not need the binary again.
+
+\begin{lstlisting}[style=cpp]
+auto model = openzl_train_model(sample, /*width=*/4);
+if (model.empty()) return;
+openzl_register_model(7, model);
+
+CompressParams p;
+p.codec = Codec::OpenZl;
+p.openzl_model_id = 7;
+auto r = compress(src, dst, p);
+\end{lstlisting}
+
+\api{openzl\_train\_and\_register} does both steps.
+\api{openzl\_export\_model} returns the bytes stored under an id. The C
+entry points are \api{spectra8\_openzl\_train\_model},
+\api{spectra8\_openzl\_register\_model},
+\api{spectra8\_openzl\_export\_model} and
+\api{spectra8\_openzl\_train\_and\_register}, with the same size-query
+convention as Crystal's profile model. A trained compressor and
+\api{filters} together are \api{InvalidArgument}.
+
+\api{<spectra8/record\_front.hpp>} is a separate frontend for a fixed
+layout: a header size and a list of field widths. Each column is tried
+with Crystal, with zstd and, for a width of 1, 2, 4 or 8 bytes, with
+OpenZL's numeric graph at level 7, and the smallest payload is kept. The
+frame is not \texttt{LHC4}. It exists to compare a typed split with a
+whole-file codec.
+
+\section{Random access}
+
+With \api{seek\_table} set, \api{get\_seek\_table} returns one
+\api{SeekEntry} per block: \api{compressed\_size} is the serialised block,
+\api{regen\_size} is the decompressed size. \api{decompress\_block} writes
+that one block. Without a seek table the same call scans headers, which is
+correct and slower. The index is zero-based. zstd, OpenZL and bzip3 frames have no
+Spectra8 block index; the call does not apply to them.
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.seek_table = true;
+p.block_checksums = true;
+auto c = compress(src, comp, p);
+
+auto table = get_seek_table(comp);
+if (!table || table->size() < 4) return;
+std::vector<std::byte> block((*table)[3].regen_size);
+auto r = decompress_block(comp, /*index=*/3, block);
+\end{lstlisting}
+
+\section{Statistics}
+\label{sec:stats}
+
+\api{get\_compress\_stats} accumulates one record per successful
+\api{compress} since the last \api{reset\_compress\_stats}.
+It counts input and output bytes, whether a filter was kept, which wire
+format was written (\api{StatsWirePath}: native external, L4EF filtered,
+L4EF stored, or Spectra8), and the Auto winner in \api{auto\_codec\_hits}.
+Crystal profile blocks and profile escapes are counted per Spectra8 block, in
+\api{crystal\_profile\_blocks} and \api{crystal\_profile\_escapes}.
+
+\api{format\_compress\_stats} and \api{format\_auto\_codec\_stats} render
+those counters as text. The second is empty when no Auto call has been
+recorded. Reset before a batch you want to measure on its own; the counters
+are process-wide, not per thread.
+
+\section{Pages on a GPU}
+\label{sec:pump}
+
+The page pump decodes on the CPU. \api{PagePump} unzips a frame and copies
+the plain pages to device memory. \api{GpuBackend::Host} is always available and copies
+into a heap buffer. \api{Cuda}, \api{Hip} and \api{Metal} are present when
+the build found that toolkit. \api{Default} picks the first real GPU, else
+Host. \api{gpu\_transport\_available} is the query.
+
+\begin{lstlisting}[style=cpp]
+#include <spectra8/page_service.hpp>
+
+spectra8::PagePump pump; // Default backend
+if (!pump.ok()) return;
+auto st = pump.bind(comp);
+if (st != spectra8::Status::Ok) return;
+void* dev = pump.transport().alloc_device(pump.total_bytes());
+auto n = pump.push_all(dev);
+pump.transport().free_device(dev);
+\end{lstlisting}
+
+\api{PagePumpParams} sets \api{unzip\_threads} (0 means all cores),
+\api{ring\_slots} (default 3, clamped to 2--8) and \api{batch\_bytes}
+(default 8\,MiB), the size at which pages are coalesced into one copy.
+\api{push}, \api{push\_range} and \api{push\_all} write into a device pointer
+allocated by the pump's transport. This is unrelated to
+\api{CompressParams::gpu}, which only offloads Beam match finding at encode
+time, and to \api{DecompressParams::gpu} of the next section.
+
+\section{Crystal blocks on a GPU}
+\label{sec:crystalgpu}
+
+One Crystal block kind can be decoded by a GPU: the static lattice coder of
+levels 1--9, and a profile block, which runs the same rANS step. A block
+holds up to 16 independent rANS streams, and one device thread decodes one
+stream. The BWT text kind and the context mixer of levels 10--11 have no
+device decoder. Three pieces of the API belong to this.
+
+\paragraph{Writing blocks a device can decode.}
+\api{CompressParams::crystal\_gpu} keeps the encoder on that kind. The BWT
+trial is skipped and levels 10 and 11 are encoded as level 9, with level 9's
+default block of 4\,MiB. Level 0 is encoded as level 1 and does not select
+Flash. Every block is then the lattice coder or stored bytes. A profile
+still writes profile blocks, and a page that escapes the profile stays on
+the lattice. The price is ratio on the pages where the BWT kind would have
+won, which is mostly text, and at levels 10--11.
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Crystal;
+p.level = 5;
+p.crystal_gpu = true;
+auto r = compress(page, comp, p);
+\end{lstlisting}
+
+\paragraph{A host round trip.}
+\api{DecompressParams::gpu} asks \api{decompress} to run lattice and profile
+blocks on Metal, CUDA or HIP. The CPU parses the block and builds the
+tables, the device runs the streams, and the page is copied back to
+\api{dst}. The flag is off by default. A device in the machine does not
+turn it on, and \api{CompressParams::gpu} does not either. The output is the
+same bytes as on the CPU. BWT and context-mixing blocks and every other
+codec are decoded on the CPU as before. Without a device in the build or in
+the machine, or after a device error, the block is decoded by the CPU loop
+and the call still succeeds. The API has no query for this device:
+\api{gpu\_available()} reports the Beam match finder, and
+\api{gpu\_transport\_available} the page pump's copy path.
+
+\begin{lstlisting}[style=cpp]
+DecompressParams d;
+d.gpu = true;
+auto r = decompress(comp, out, d);
+\end{lstlisting}
+
+\paragraph{The step inside your own kernel.}
+To leave the page on the device, call the step from your CUDA or HIP kernel.
+\api{prepare\_crystal\_decode} parses one block on the host and returns a
+\api{CrystalDecodePlan}. \api{crystal\_decode\_stream}, in
+\api{<spectra8/crystal\_decode\_device.hpp>}, decodes one stream. That header
+includes only \api{<cstdint>}; in a \texttt{.cu} or \texttt{.hip}
+translation unit the function is \texttt{\_\_host\_\_ \_\_device\_\_}, and
+in host code it is an ordinary inline function. It does not parse and does
+not allocate.
+
+\begin{lstlisting}[style=cpp]
+#include <spectra8/crystal_decode.hpp>
+
+// block: the Crystal payload of one block; n: the size of its page.
+auto plan = spectra8::prepare_crystal_decode(block, n);
+if (!plan) return false;          // plan.status
+auto& p = plan.value;
+if (p.k == 0) return true;        // p.dst is the page already
+
+// Host form of the kernel: one call per stream s < p.k.
+std::vector<std::uint32_t> bad(p.k, 0);
+for (std::uint32_t s = 0; s < p.k; ++s)
+  spectra8::crystal_decode_stream(
+      s, p.dst.data(), p.bytes.data(), p.tab.data(), p.q.data(),
+      p.lane_sh, p.lane_mv, p.streams[s],
+      p.n, p.stride, p.trend, p.req, p.bytes_n, bad.data());
+// p.dst is the page when every bad[s] is still 0.
+\end{lstlisting}
+
+On a device, copy \api{dst}, \api{bytes}, \api{tab}, \api{q},
+\api{lane\_sh}, \api{lane\_mv} and \api{streams} to device memory, launch
+\api{k} threads, and let thread \api{s} make the call above with the device
+pointers. \api{dst} arrives with the constant and raw lanes filled in and
+the coded lanes zero, and holds the page afterwards. \api{bad} is one
+\api{uint32\_t} per stream, zeroed by the caller; a stream that would read
+outside its bytes sets its entry to 1 and stops, which means the block is
+corrupt. \api{k} is at most \api{kCrystalDecodeStreams} (16). A plan with
+\api{k == 0} needs no call: the block was stored, or no lane was coded, and
+\api{dst} is the page.
+
+The argument of \api{prepare\_crystal\_decode} is the Crystal payload of one
+block (a version byte, a kind byte, the body) and the size of its page. It
+is not a frame, and the API has no call that returns the payload of a
+block of a frame. A BWT or context-mixing payload, and a profile block whose
+profile carries an element transform (Section~\ref{sec:profile}), return
+\api{InvalidArgument}: their inverses are not this step. Write with \api{crystal\_gpu} to avoid the first
+two. A page above 4\,GiB is rejected as well.
+
+\section{The C ABI}
+\label{sec:cabi}
+
+\api{spectra8\_compress} is Beam at a level.
+\api{spectra8\_compress\_ex} adds a codec.
+\api{spectra8\_compress\_with\_options} takes
+\api{spectra8\_compress\_options}.
+Zero that struct before filling it in. Two defaults then differ from C++:
+
+\begin{itemize}
+  \item \api{auto\_min\_gain\_pct} is 0, so Auto keeps the smallest frame.
+        The C++ default is 1.
+  \item A zero \api{auto\_codecs} or \api{filter\_mask} means every codec
+        or every filter, matching the C++ defaults. The presets
+        \api{SPECTRA8\_AUTO\_CODECS\_ROOT} and
+        \api{SPECTRA8\_FILTERS\_32} (and the 16- and 64-bit filter
+        presets) match the C++ masks.
+\end{itemize}
+
+The C options struct has no thread count, seek table, checksum or
+match-finder \api{gpu} flag. Those remain on the C++ \api{CompressParams}.
+It does have \api{crystal\_gpu} (0 or 1), with the meaning of
+Section~\ref{sec:crystalgpu}. \api{spectra8\_decompress} takes no options,
+so \api{DecompressParams::gpu} and \api{prepare\_crystal\_decode} are C++
+only. Profiles, training and the page pump have matching C entry points,
+including
+\api{spectra8\_set\_thread\_profile},
+\api{spectra8\_train\_and\_register\_profile},
+\api{spectra8\_openzl\_train\_and\_register} and
+\api{spectra8\_page\_pump\_push\_all}.
+\api{openzl\_model\_id} in the options struct is 0 when the struct is
+zeroed, which keeps the generic OpenZL graph.
+Training and registration return 1 on success and 0 on failure.
+A status-returning call uses \api{spectra8\_status}, and
+\api{spectra8\_status\_message} describes it.
+
+\section{Examples}
+\label{sec:examples}
+
+Both examples round-trip a page. \api{decompress} does not take a codec or a
+filter mask: the frame records which coder and which transform were kept.
+
+\subsection{Crystal, level 5, 32-bit filters}
+
+Level~5 stays on Crystal's static coder. \api{kFilters32} limits detection to
+the 32-bit family (shuffle, delta, zigzag, dictionary and the rest of that
+preset). \api{filter\_fallback} stays at its default, so a transform is written
+only when it beats the unfiltered page. One thread is enough for a single
+page. Level~0 would ignore \api{Codec::Crystal} and emit Flash.
+
+\begin{lstlisting}[style=cpp]
+#include <spectra8/spectra8.hpp>
+#include <algorithm>
+#include <span>
+#include <vector>
+
+using namespace spectra8;
+
+// column is one page of little-endian int32 or float32 values.
+bool roundtrip_crystal(std::span<const std::byte> column) {
+  CompressParams p;
+  p.codec = Codec::Crystal;
+  p.level = 5;
+  p.filters = true;
+  p.filter_mask = kFilters32;
+  p.threads = 1;
+
+  std::vector<std::byte> comp(compress_bound(column.size(), p.codec));
+  auto c = compress(column, comp, p);
+  if (!c) return false;  // status_message(c.status)
+  comp.resize(c.value);
+
+  auto n = get_frame_content_size(comp);
+  if (!n || *n != column.size()) return false;
+  std::vector<std::byte> plain(*n);
+  auto d = decompress(comp, plain);
+  if (!d || d.value != column.size()) return false;
+  return std::equal(plain.begin(), plain.end(), column.begin());
+}
+\end{lstlisting}
+
+\subsection{Grating on an int32 column}
+
+Grating reads the page as little-endian integers. Leave \api{filters} off: a
+byte transform splits the 32-bit values, and a dictionary remap replaces them
+with byte ids before the coder runs. The level is not part of the model.
+Any value from 1 to 11 is the same bitstream; level~0 still selects Flash.
+
+There is no width argument. The encoder scores widths 1, 2, 4 and 8, keeps
+the cheapest one that divides the page, and stores values too rare for a
+frequency slot behind one escape symbol. A peaked int32 column is priced as
+4-byte symbols. The byte length must be a multiple of 4. On a little-endian
+host the native \api{int32\_t} image is already that layout.
+
+\begin{lstlisting}[style=cpp]
+#include <spectra8/spectra8.hpp>
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+using namespace spectra8;
+
+bool roundtrip_grating_i32(std::span<const std::int32_t> values) {
+  CompressParams p;
+  p.codec = Codec::Grating;
+  p.filters = false;
+
+  auto src = std::as_bytes(values);
+  std::vector<std::byte> comp(compress_bound(src.size(), Codec::Grating));
+  auto c = compress(src, comp, p);
+  if (!c) return false;
+  comp.resize(c.value);
+
+  auto n = get_frame_content_size(comp);
+  if (!n || *n != src.size() || (*n % sizeof(std::int32_t)) != 0)
+    return false;
+  std::vector<std::int32_t> plain(*n / sizeof(std::int32_t));
+  auto dst = std::as_writable_bytes(std::span(plain));
+  auto d = decompress(comp, dst);
+  if (!d || d.value != src.size()) return false;
+  return std::equal(plain.begin(), plain.end(), values.begin());
+}
+\end{lstlisting}
+
+\section{Recipes}
+
+\paragraph{A numeric page, fast decode.}
+The Crystal level-5 round trip above is the usual RNTuple page setting when
+the column is not covered by a built-in profile.
+
+\paragraph{The same column on every page.}
+Train once from a representative sample, register id 5 in every process that
+will read the files, and set the profile on the writer.
+
+\begin{lstlisting}[style=cpp]
+bool ok = train_and_register_profile(5, sample, /*stride=*/4, /*level=*/5);
+CompressParams p;
+p.codec = Codec::Crystal;
+p.profile = Profile::Custom;
+p.profile_id = 5;
+\end{lstlisting}
+
+\paragraph{A binary blob, simple.}
+Default parameters. Level 1, 5 and 9 are the fast, ordinary and high Beam
+settings. Levels 10 and 11 spend encode time in the optimal parser and decode
+at Beam's normal speed.
+
+\begin{lstlisting}[style=cpp]
+auto r = compress(src, dst, /*level=*/5);
+\end{lstlisting}
+
+\paragraph{An executable.}
+Laser, filters on so the branch normaliser can run, level 5.
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Laser;
+p.level = 5;
+p.filters = true;
+\end{lstlisting}
+
+\paragraph{Let the library choose, but stay fast.}
+Auto at level 5 over zstd, Beam and Crystal, requiring a 1\% size win per
+doubling of decode time.
+
+\begin{lstlisting}[style=cpp]
+CompressParams p;
+p.codec = Codec::Auto;
+p.level = 5;
+p.auto_min_gain_pct = 1;
+p.auto_codecs = kAutoCodecsRoot;
+p.filters = true;
+\end{lstlisting}
+
+\end{document}

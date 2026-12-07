@@ -60,14 +60,33 @@ constexpr u32 kM = u32{1} << kPrec;
 // ~6 bytes per extra stream; the decoder takes any k <= kMaxStreams.
 constexpr int kMaxStreams = 16;
 [[maybe_unused]] constexpr int kV8Width = 8;  // streams per vector group
-constexpr int kMaxLanes = 16;
+// Lanes of a model. A version 1 payload (and a profile, a decode plan, a
+// GPU job) has at most kMaxLanesV1; the wider strides are the version 2
+// prototype (SPECTRA8_CRYSTAL_PROTO, see build_crystal_static).
+constexpr int kMaxLanes = 32;
+constexpr int kMaxLanesV1 = 16;
 constexpr int kMaxGroups = 64;     // groups per feature
 constexpr int kMaxCtxLane = 64;    // ka * kb
 constexpr u32 kRansL = u32{1} << 16;
 
 // kRecEq: 1 while every earlier byte of the current record equals the byte
 // one record back (whole-record repeats), else 0. Maintained per stream.
-enum Feat : u8 { kNone = 0, kC1, kC2, kLat1, kLat2, kTrend, kRecEq, kFeatCount };
+// Version 2 prototype, context features only (S > 1):
+//   kCarry: 1 when the previous byte (the next lower byte of a little-
+//     endian element) is below its value one record back, i.e. the low
+//     part of a growing value wrapped and this byte took the carry;
+//   kRes1: the previous byte minus its value one record back.
+enum Feat : u8 { kNone = 0, kC1, kC2, kLat1, kLat2, kTrend, kRecEq, kCarry, kRes1, kFeatCount };
+constexpr int kFeatCountV1 = kRecEq + 1;  // features of a version 1 model
+
+// Prototype switches of the version 2 body (crystal.hpp: kCrystalProto*).
+constexpr unsigned kProtoFeat = 2;
+thread_local unsigned t_proto = 0;
+struct ProtoScope {
+  unsigned prev;
+  explicit ProtoScope(unsigned p) : prev(t_proto) { t_proto = p; }
+  ~ProtoScope() { t_proto = prev; }
+};
 
 inline u32 feat_at(const u8* buf, usize pos, usize start, usize off) noexcept {
   return pos >= start + off ? buf[pos - off] : 0u;
@@ -83,6 +102,8 @@ inline u32 feat_value(Feat f, const u8* buf, usize pos, usize start, usize S,
     case kTrend:
       return (2 * feat_at(buf, pos, start, S) - feat_at(buf, pos, start, 2 * S)) & 255u;
     case kRecEq: return rec_eq;
+    case kCarry: return feat_at(buf, pos, start, 1) < feat_at(buf, pos, start, S + 1);
+    case kRes1: return (feat_at(buf, pos, start, 1) - feat_at(buf, pos, start, S + 1)) & 255u;
     default: return 0;
   }
 }
@@ -1064,6 +1085,10 @@ struct SearchCfg {
       if (S > 1) singles[ns++] = kLat2;
       singles[ns++] = kTrend;
       if (S > 1) singles[ns++] = kRecEq;
+      if (S > 1 && (t_proto & kProtoFeat)) {
+        singles[ns++] = kCarry;
+        singles[ns++] = kRes1;
+      }
     }
     kmax = (level <= 3 && !deep) ? 16 : (level <= 6 && !deep) ? 32 : kMaxGroups;
     max_bins = (level <= 3 && !deep) ? 64 : (level <= 6 && !deep) ? 128 : 256;
@@ -1262,7 +1287,8 @@ void search_pairs(LaneStats& ls, const SearchCfg& cfg, const BaseScan& bs, Candi
   });
 }
 
-void choose_lane_model_in(LaneStats& ls, int level, int S, LaneScans& scans, LaneModel& out) {
+void choose_lane_model_in(LaneStats& ls, int level, int S, LaneScans& scans, LaneModel& out,
+                          bool quick_pass = false) {
   // Levels 4+ add features, deeper grouping and the pair search. On a lane
   // that the level-1 search already finds near-incompressible (>= 7.5
   // bit/symbol: float mantissa bytes, hashes, noise) they cannot recover
@@ -1272,7 +1298,7 @@ void choose_lane_model_in(LaneStats& ls, int level, int S, LaneScans& scans, Lan
   const bool deep = (level >= 11) || (std::getenv("SPECTRA8_CONTEXT_ORACLE") != nullptr);
   if (level >= 4 && !deep) {
     LaneModel quick;
-    choose_lane_model_in(ls, 1, S, scans, quick);
+    choose_lane_model_in(ls, 1, S, scans, quick, true);
     // Only lanes the quick search left without a context qualify; their
     // cost is the no-context table cost of their base.
     if (quick.fa == kNone &&
@@ -1287,7 +1313,16 @@ void choose_lane_model_in(LaneStats& ls, int level, int S, LaneScans& scans, Lan
   int nb = 0;
   bases[nb++] = kNone;
   bases[nb++] = kC1;
-  if ((level >= 4 || deep) && S > 1) bases[nb++] = kLat1;
+  // The byte one record back as the base at every level: without it a
+  // monotonic integer column (offsets, event ids) has no model at levels
+  // 1-3 and came out 3x to 21x larger than at level 5. The extra base
+  // costs those levels about 10% of their encode speed on a column it
+  // does not help.
+  // Not in the quick pass of the levels above: with this base its best
+  // candidate is more often one without a context, and the 7.5-bit bar
+  // then stopped lanes the full search improves (32-byte records read at
+  // stride 16: 0.6% larger at level 5, 0.9% at level 9).
+  if (S > 1 && !quick_pass) bases[nb++] = kLat1;
   if (level >= 6 || deep) bases[nb++] = kTrend;
   if ((level >= 7 || deep) && S > 1) bases[nb++] = kLat2;
   if ((level >= 8 || deep) && S == 1) bases[nb++] = kC2;
@@ -1397,7 +1432,8 @@ inline u32 context_of(const Model& m, const LaneModel& lm, const u8* buf, usize 
 // Header (model) serialization.
 // ---------------------------------------------------------------------------
 // Layout: varint(arith_len), arith-coded part, plain mantissa bits.
-void write_model(const Model& m, std::vector<u8>& out) {
+// `v2` (prototype): 4-bit feature fields.
+void write_model(const Model& m, std::vector<u8>& out, bool v2 = false) {
   std::vector<u8> arith;
   SideBitsEnc side;
   HdrEnc e;
@@ -1409,8 +1445,8 @@ void write_model(const Model& m, std::vector<u8>& out) {
     e.raw(2, lm.mode);
     if (lm.mode == kLaneConst) e.raw(8, lm.value);
     if (lm.mode != kLaneCoded) continue;
-    e.raw(3, lm.fa);
-    e.raw(3, lm.fb);
+    e.raw(v2 ? 4 : 3, lm.fa);
+    e.raw(v2 ? 4 : 3, lm.fb);
     e.raw(3, lm.rbase);
     e.raw(6, static_cast<u32>(lm.ka - 1));
     e.raw(6, static_cast<u32>(lm.kb - 1));
@@ -1446,7 +1482,7 @@ void write_model(const Model& m, std::vector<u8>& out) {
   w.bytes(side.bytes.data(), side.bytes.size());
 }
 
-bool read_model(Model& m, const u8* d, usize n) {
+bool read_model(Model& m, const u8* d, usize n, bool v2 = false) {
   ByteReader r(d, n);
   const usize arith_len = static_cast<usize>(r.varint());
   if (r.error || arith_len > r.remaining()) return false;
@@ -1465,8 +1501,9 @@ bool read_model(Model& m, const u8* d, usize n) {
     lm.mode = static_cast<u8>(mode);
     if (mode == kLaneConst) lm.value = static_cast<u8>(dec.raw(8));
     if (mode != kLaneCoded) continue;  // base: the sentinel row, set below
-    const u32 fa = dec.raw(3), fb = dec.raw(3), rb = dec.raw(3);
-    if (fa >= kFeatCount || fb >= kFeatCount || rb >= kRecEq) return false;
+    const u32 fa = dec.raw(v2 ? 4 : 3), fb = dec.raw(v2 ? 4 : 3), rb = dec.raw(3);
+    const u32 nfeat = v2 ? kFeatCount : kFeatCountV1;
+    if (fa >= nfeat || fb >= nfeat || rb >= kRecEq) return false;
     lm.fa = static_cast<Feat>(fa);
     lm.fb = static_cast<Feat>(fb);
     lm.rbase = static_cast<Feat>(rb);
@@ -2705,14 +2742,14 @@ CRY_INLINE void decode_one_lane(StreamState& st, usize step, const DecLane& L,
 constexpr int kLaneRb[3] = {kNone, kC1, kLat1};
 constexpr int lane_rb_index(u32 rb) noexcept { return rb == kNone ? 0 : rb == kC1 ? 1 : rb == kLat1 ? 2 : -1; }
 constexpr int lane_code(u32 fa, u32 fb, int rbi) noexcept {
-  return (static_cast<int>(fa) * kFeatCount + static_cast<int>(fb)) * 3 + rbi;
+  return (static_cast<int>(fa) * kFeatCountV1 + static_cast<int>(fb)) * 3 + rbi;
 }
 
 constexpr int kLaneSkipCode = -1;  // skipped lane (constant or raw)
 
 // True if every lane of the block is covered by the lane body.
 inline bool lane_body_covers(const DecLane* lanes, usize S, bool req) noexcept {
-  if (req || S < 2 || S > kMaxLanes) return false;
+  if (req || S < 2 || S > kMaxLanesV1) return false;
   for (usize l = 0; l < S; ++l)
     if (!lane_skipped(lanes[l]) && lane_rb_index(lane_shr(lanes[l].sh) / 8) < 0) return false;
   return true;
@@ -2983,6 +3020,8 @@ int sanitize_stride(const u8* src, usize n, int stride) {
 struct IndexScratch {
   std::vector<u8> trend;  // (2 * src[pos - S] - src[pos - 2S]) & 255
   std::vector<u8> req;    // record-equal flag at pos (lanes before pos's lane)
+  std::vector<u8> carry;  // src[pos - 1] < src[pos - S - 1]
+  std::vector<u8> res1;   // (src[pos - 1] - src[pos - S - 1]) & 255
 };
 
 IndexScratch& index_scratch() {
@@ -3004,6 +3043,8 @@ inline FeatSrc feature_source(Feat f, const u8* src, usize S, const IndexScratch
     case kLat2: return {src, 2 * S};
     case kTrend: return {sc.trend.data(), 0};
     case kRecEq: return {sc.req.data(), 0};
+    case kCarry: return {sc.carry.data(), 0};
+    case kRes1: return {sc.res1.data(), 0};
     default: return {};
   }
 }
@@ -3051,11 +3092,23 @@ void index_block(const Model& m, const u8* src, const usize* bounds, int k, u32*
   const usize S = static_cast<usize>(m.stride);
   const usize n = bounds[k];
   IndexScratch& sc = index_scratch();
-  bool uses_trend = false, uses_req = false;
+  bool uses_trend = false, uses_req = false, uses_low = false;
   for (int l = 0; l < m.stride; ++l) {
     const LaneModel& lm = m.lane[l];
     uses_trend |= lm.fa == kTrend || lm.fb == kTrend || lm.rbase == kTrend;
     uses_req |= lm.fa == kRecEq || lm.fb == kRecEq;
+    uses_low |= lm.fa == kCarry || lm.fb == kCarry || lm.fa == kRes1 || lm.fb == kRes1;
+  }
+  if (uses_low) {
+    // Read past a stream's prologue only: both bytes lie in the stream.
+    if (sc.carry.size() < n) sc.carry.resize(n);
+    if (sc.res1.size() < n) sc.res1.resize(n);
+    u8* cy = sc.carry.data();
+    u8* rs = sc.res1.data();
+    for (usize pos = S + 1; pos < n; ++pos) {
+      cy[pos] = src[pos - 1] < src[pos - S - 1];
+      rs[pos] = static_cast<u8>(src[pos - 1] - src[pos - S - 1]);
+    }
   }
   if (uses_trend) {
     // Only positions past a stream's prologue are read; all lie >= 2S.
@@ -3206,9 +3259,12 @@ void train_model_from_sample(const u8* src, usize n, int stride, int level, Mode
   const usize per_stream = (kAnalysisMax / static_cast<usize>(k)) * S;  // <= kAnalysisMax per lane
   usize sample = 0;
   for (int s = 0; s < k; ++s) sample += min_of(bounds[s + 1], bounds[s] + per_stream) - bounds[s];
+  // Prototype features (the search offers them under the same condition).
+  const bool low_feats = !for_profile && (t_proto & kProtoFeat) && level >= 4 && S > 1;
+  const int nfeat = low_feats ? kFeatCount : kFeatCountV1;
   for (int l = 0; l < stride; ++l) {
     stats[l].raw.resize(sample / S + 1);
-    for (int f = 1; f < kFeatCount; ++f) stats[l].fv[f].resize(sample / S + 1);
+    for (int f = 1; f < nfeat; ++f) stats[l].fv[f].resize(sample / S + 1);
   }
   usize fill[kMaxLanes] = {};
   // Per stream: de-interleave the lanes, then derive every feature from
@@ -3259,6 +3315,18 @@ void train_model_from_sample(const u8* src, usize n, int stride, int level, Mode
       const usize db = l >= 2 ? 0 : (S == 1 ? 2 : 1);
       shifted(fc1, stats[la].raw.data() + seg[la], cnt[la], da);
       shifted(fc2, stats[lb].raw.data() + seg[lb], cnt[lb], db);
+      if (low_feats) {
+        // The byte at pos - S - 1 is the previous record's fc1 (0 before
+        // the stream start, as fc1 itself).
+        u8* fcy = ls.fv[kCarry].data() + seg[l];
+        u8* frs = ls.fv[kRes1].data() + seg[l];
+        u32 back = 0;
+        for (usize r = 0; r < nr; ++r) {
+          fcy[r] = fc1[r] < back;
+          frs[r] = static_cast<u8>(fc1[r] - back);
+          back = fc1[r];
+        }
+      }
       for (usize r = 0; r < nr; ++r) ftr[r] = static_cast<u8>(2 * fl1[r] - fl2[r]);
       for (usize r = 0; r < nr; ++r) {
         frq[r] = req_prev[r];
@@ -3270,7 +3338,7 @@ void train_model_from_sample(const u8* src, usize n, int stride, int level, Mode
   }
   for (int l = 0; l < stride; ++l) {
     stats[l].raw.resize(fill[l]);
-    for (int f = 1; f < kFeatCount; ++f) stats[l].fv[f].resize(fill[l]);
+    for (int f = 1; f < nfeat; ++f) stats[l].fv[f].resize(fill[l]);
   }
   // Lane modes (dynamic blocks only; a profile serves pages its sample did
   // not see). Constant lanes are known before the search; raw lanes need
@@ -3396,7 +3464,8 @@ void train_model_from_sample(const u8* src, usize n, int stride, int level, Mode
 //   u8 stride, u8 K, varint model_len, model, varint stream sizes (K-1),
 //   streams.
 void build_crystal_static(const u8* src, usize n, int level, int stride,
-                         std::vector<u8>& payload) {
+                         std::vector<u8>& payload, unsigned proto) {
+  const ProtoScope scope(proto);
   Model m;
   std::vector<u32> idx;
   train_model_from_sample(src, n, stride, level, m, &idx, false);
@@ -3419,7 +3488,7 @@ void build_crystal_static(const u8* src, usize n, int level, int stride,
   payload.push_back(static_cast<u8>(stride));
   payload.push_back(static_cast<u8>(k));
   std::vector<u8> model_bytes;
-  write_model(m, model_bytes);
+  write_model(m, model_bytes, proto != 0);
   ByteWriter w(payload);
   w.varint(model_bytes.size());
   w.bytes(model_bytes);
@@ -3502,7 +3571,7 @@ static Status decode_crystal_streams(const Model& m, bool compact, const u8* tab
     plan->q.assign(lanes[0].q, lanes[0].q + static_cast<usize>(stride) * 512u);
     plan->bytes.assign(t.padded.data(), t.padded.data() + off);
     plan->bytes_n = static_cast<u32>(off);
-    for (int l = 0; l < stride && l < kMaxLanes; ++l) {
+    for (int l = 0; l < stride && l < kMaxLanesV1; ++l) {
       plan->lane_sh[l] = lanes[l].sh;
       plan->lane_mv[l] = lanes[l].mv;
     }
@@ -3533,7 +3602,7 @@ static Status decode_crystal_streams(const Model& m, bool compact, const u8* tab
     job.q_u32s = static_cast<u32>(stride) * 512u;
     job.bytes = t.padded.data();
     job.bytes_n = static_cast<u32>(off);
-    for (int l = 0; l < stride && l < kMaxLanes; ++l) {
+    for (int l = 0; l < stride && l < kMaxLanesV1; ++l) {
       job.lane_sh[l] = lanes[l].sh;
       job.lane_mv[l] = lanes[l].mv;
     }
@@ -3613,7 +3682,7 @@ Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool u
   ByteReader r(data, len);
   const int stride = r.byte();
   const int k = r.byte();
-  if (r.error || stride < 1 || stride > kMaxLanes || k < 1 || k > kMaxStreams)
+  if (r.error || stride < 1 || stride > kMaxLanesV1 || k < 1 || k > kMaxStreams)
     return Status::CorruptInput;
   const usize model_len = static_cast<usize>(r.varint());
   if (r.error || model_len > r.remaining()) return Status::CorruptInput;
@@ -3628,6 +3697,87 @@ Status decode_crystal_static(const u8* data, usize len, u8* dst, usize n, bool u
     if (!raw) return Status::CorruptInput;
   }
   return decode_crystal_model_streams(m, k, r, dst, n, raw, use_gpu, plan);
+}
+
+// Version 2 prototype body: the layout of the version 1 body with strides
+// up to kMaxLanes and the features kCarry and kRes1.
+// A reference loop, one stream after the other, every feature through
+// feat_value and the symbol by a search of the cumulative frequencies: it
+// is there to prove the sizes round-trip, not to be timed.
+Status decode_crystal_static_v2(const u8* data, usize len, u8* dst, usize n) {
+  ByteReader r(data, len);
+  const int stride = r.byte();
+  const int k = r.byte();
+  if (r.error || stride < 1 || stride > kMaxLanes || k < 1 || k > kMaxStreams)
+    return Status::CorruptInput;
+  const usize model_len = static_cast<usize>(r.varint());
+  if (r.error || model_len > r.remaining()) return Status::CorruptInput;
+  const u8* model_bytes = r.take(model_len);
+  Model m;
+  m.stride = stride;
+  if (!read_model(m, model_bytes, model_len, true)) return Status::CorruptInput;
+  const usize S = static_cast<usize>(stride);
+  const usize raw_len = raw_section_size(lane_modes_of(m), S, n);
+  const u8* raw = nullptr;
+  if (raw_len) {
+    raw = r.take(raw_len);
+    if (!raw) return Status::CorruptInput;
+  }
+  if (!model_all_coded(m)) fill_skipped_lanes(lane_modes_of(m), S, raw, dst, n);
+  if (m.nctx == 0) return Status::Ok;
+  usize lens[kMaxStreams];
+  usize sum = 0;
+  for (int s = 0; s + 1 < k; ++s) {
+    lens[s] = static_cast<usize>(r.varint());
+    if (r.error) return Status::CorruptInput;
+    sum += lens[s];
+  }
+  if (sum > r.remaining()) return Status::CorruptInput;
+  lens[k - 1] = r.remaining() - sum;
+  usize bounds[kMaxStreams + 1];
+  split_streams(n, stride, k, bounds);
+  std::vector<u16> cum(static_cast<usize>(m.nctx) * 257);
+  for (u32 c = 0; c < m.nctx; ++c) {
+    u32 acc = 0;
+    u16* row = cum.data() + static_cast<usize>(c) * 257;
+    for (int t = 0; t < 256; ++t) {
+      row[t] = static_cast<u16>(acc);
+      acc += m.freq[static_cast<usize>(c) * 256 + static_cast<usize>(t)];
+    }
+    row[256] = static_cast<u16>(acc);
+  }
+  for (int s = 0; s < k; ++s) {
+    const u8* p = r.take(lens[s]);
+    if (!p || lens[s] < 4) return Status::CorruptInput;
+    const u8* end = p + lens[s];
+    u32 x = static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) |
+            (static_cast<u32>(p[2]) << 16) | (static_cast<u32>(p[3]) << 24);
+    p += 4;
+    const usize start = bounds[s];
+    u32 rec_eq = 1;
+    usize l = 0;
+    for (usize pos = start; pos < bounds[s + 1]; ++pos) {
+      if (l == 0) rec_eq = 1;
+      const LaneModel& lm = m.lane[l];
+      if (lm.mode == kLaneCoded) {
+        const u32 c = context_of(m, lm, dst, pos, start, rec_eq);
+        const u16* row = cum.data() + static_cast<usize>(c) * 257;
+        const u32 slot = x & (kM - 1);
+        const u32 sym = static_cast<u32>(std::upper_bound(row, row + 257, static_cast<u16>(slot)) - row) - 1;
+        if (sym > 255) return Status::CorruptInput;
+        x = static_cast<u32>(row[sym + 1] - row[sym]) * (x >> kPrec) + slot - row[sym];
+        if (x < kRansL) {
+          if (end - p < 2) return Status::CorruptInput;
+          x = (x << 16) | static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8);
+          p += 2;
+        }
+        dst[pos] = static_cast<u8>(sym + feat_value(lm.rbase, dst, pos, start, S));
+      }
+      rec_eq &= dst[pos] == feat_at(dst, pos, start, S);
+      if (++l == S) l = 0;
+    }
+  }
+  return Status::Ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -3694,7 +3844,7 @@ struct StaticProfileHolder {
 
 static void finalize_profile(StaticProfileHolder& h) {
   const Model& m = h.model;
-  if (m.stride < 1 || m.stride > kMaxLanes) return;
+  if (m.stride < 1 || m.stride > kMaxLanesV1) return;
   std::vector<u16> cum(static_cast<usize>(m.nctx) * 256);
   for (u32 c = 0; c < m.nctx; ++c) {
     u32 acc = 0;
@@ -4116,7 +4266,7 @@ static Filter train_profile(const u8* sample, usize n, int stride, int level, Mo
 }
 
 bool train_and_register_profile(u32 profile_id, const u8* sample, usize n, int stride, int level) {
-  if (profile_id < 5 || stride < 1 || stride > kMaxLanes || n < static_cast<usize>(stride))
+  if (profile_id < 5 || stride < 1 || stride > kMaxLanesV1 || n < static_cast<usize>(stride))
     return false;
   auto h = std::make_shared<StaticProfileHolder>();
   h->transform = train_profile(sample, n, stride, level, h->model);
@@ -4131,7 +4281,7 @@ bool train_and_register_profile(u32 profile_id, const u8* sample, usize n, int s
 
 bool train_profile_model(const u8* sample, usize n, int stride, std::vector<u8>& out, int level) {
   out.clear();
-  if (stride < 1 || stride > kMaxLanes || n < static_cast<usize>(stride) || !sample)
+  if (stride < 1 || stride > kMaxLanesV1 || n < static_cast<usize>(stride) || !sample)
     return false;
   Model m;
   const Filter transform = train_profile(sample, n, stride, level, m);
@@ -4145,7 +4295,7 @@ bool register_profile_model(u32 profile_id, const u8* model_bytes, usize model_l
     return false;
   const int stride = model_bytes[0] & 31;
   const unsigned transform_code = model_bytes[0] >> 5;
-  if (stride < 1 || stride > kMaxLanes || transform_code >= 7)
+  if (stride < 1 || stride > kMaxLanesV1 || transform_code >= 7)
     return false;
 
   {

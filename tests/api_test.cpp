@@ -4557,6 +4557,84 @@ void test_crystal_decode_from_device_function() {
   std::printf("  [crystal_decode_stream] device function matched the page\n");
 }
 
+// Encoder rules that trade nothing in the format: the record-back base at
+// the fast levels and every record stride up to 16.
+void test_crystal_encoder_rules() {
+  using spectra8::detail::u8;
+  // A lattice payload; version 2 with the SPECTRA8_CRYSTAL_PROTO switch on
+  // (same first bytes: stride, stream count). Layout after (ver, kind):
+  // stride, stream count.
+  auto lattice = [](const std::vector<u8>& p) {
+    return p.size() > 4 && (p[0] == 1 || p[0] == 2) && p[1] == kCryKindStatic;
+  };
+  auto roundtrip = [](const std::vector<u8>& src, int level, std::vector<u8>& payload) {
+    payload.clear();
+    spectra8::detail::build_crystal_block(src.data(), src.size(), level, payload);
+    std::vector<u8> back(src.size());
+    const auto st = spectra8::detail::decode_crystal_block(payload.data(), payload.size(),
+                                                           back.data(), src.size());
+    return st == spectra8::Status::Ok && back == src;
+  };
+  // A sorted id column: int32, steps of 0..3.
+  auto ids = [](std::size_t count) {
+    std::vector<u8> v(count * 4);
+    std::mt19937 rng(7);
+    std::uint32_t x = 1000000;
+    for (std::size_t i = 0; i < count; ++i) {
+      x += rng() & 3;
+      std::memcpy(v.data() + i * 4, &x, 4);
+    }
+    return v;
+  };
+
+  std::vector<u8> p1, p5;
+  const std::vector<u8> big = ids(256 * 1024);  // 1 MiB
+  check(roundtrip(big, 1, p1), "crystal L1 sorted ids roundtrip");
+  check(roundtrip(big, 5, p5), "crystal L5 sorted ids roundtrip");
+  check(lattice(p1), "crystal L1 sorted ids use the lattice");
+  check(p1.size() * 10 <= p5.size() * 11,
+        "crystal L1 sorted ids within 10% of L5 (" + std::to_string(p1.size()) + " vs " +
+            std::to_string(p5.size()) + ")");
+
+  // 10-byte records {u16 channel, u16 adc, u32 time, u16 flags}: stride 10,
+  // not the 5 that folds two fields into each lane.
+  {
+    std::vector<u8> recs;
+    std::mt19937 rng(23);
+    std::uint32_t t = 0;
+    auto put = [&](std::uint32_t v, int bytes) {
+      for (int b = 0; b < bytes; ++b) recs.push_back(static_cast<u8>(v >> (8 * b)));
+    };
+    for (int i = 0; i < 40000; ++i) {
+      t += rng() % 97;
+      put(rng() % 1536, 2);
+      put(200 + rng() % 700, 2);
+      put(t, 4);
+      put(rng() % 16 == 0 ? 1u << (rng() % 5) : 0u, 2);
+    }
+    for (const int level : {1, 5, 9, 10}) {
+      std::vector<u8> p;
+      check(roundtrip(recs, level, p),
+            "crystal 10-byte records roundtrip L" + std::to_string(level));
+      if (level <= 9)
+        check(lattice(p) && p[2] == 10,
+              "crystal 10-byte records take stride 10 at L" + std::to_string(level) + " (" +
+                  std::to_string(p.size() > 2 ? p[2] : -1) + ")");
+    }
+    // The lattice-only encoder, and its decode with the device path asked
+    // for (the CPU loop without a device).
+    std::vector<u8> g, back(recs.size());
+    spectra8::detail::build_crystal_block(recs.data(), recs.size(), 5, g, 0, true);
+    check(crystal_payload_kind(g) == kCryKindStatic && g.size() > 4 && g[2] == 10,
+          "crystal_gpu 10-byte records take stride 10");
+    const auto st =
+        spectra8::detail::decode_crystal_block(g.data(), g.size(), back.data(), back.size(), true);
+    check(st == spectra8::Status::Ok && back == recs, "crystal_gpu 10-byte records roundtrip");
+  }
+
+  std::printf("  [crystal_encoder_rules] record base, strides passed\n");
+}
+
 void test_crystal_match_bypass() {
   std::string repetitive;
   for (int i = 0; i < 300; ++i) {
@@ -5064,6 +5142,7 @@ int main() {
   test_crystal_gpu_flag();
   test_crystal_gpu_decode();
   test_crystal_decode_from_device_function();
+  test_crystal_encoder_rules();
   test_crystal_match_bypass();
   test_fused_transforms();
   test_accelerated_bit_unpack();
